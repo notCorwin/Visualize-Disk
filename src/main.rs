@@ -1,6 +1,5 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
-mod demo;
 mod file_actions;
 mod permission;
 mod platform;
@@ -352,11 +351,6 @@ enum WorkerCmd {
         generation: u64,
         path: PathBuf,
         identity: scan::FileIdentity,
-    },
-    DemoAction {
-        generation: u64,
-        action: demo::DemoAction,
-        seed: u64,
     },
     WatchEvents {
         generation: u64,
@@ -748,20 +742,6 @@ impl SceneWorker {
                         let dirty = s.remove_directory(&path, identity);
                         emit_dirty(s, l, &dirty, generation, physical_size, &evt_tx);
                     }
-                    WorkerCmd::DemoAction {
-                        generation,
-                        action,
-                        seed,
-                    } => {
-                        if worker_token.load(Ordering::Relaxed) != generation {
-                            continue;
-                        }
-                        let (Some(s), Some(l)) = (scene_tree.as_mut(), layout_tree.as_mut()) else {
-                            continue;
-                        };
-                        let dirty = s.apply_demo_action(action, seed);
-                        emit_dirty(s, l, &dirty, generation, physical_size, &evt_tx);
-                    }
                     WorkerCmd::WatchEvents { generation, events } => {
                         if worker_token.load(Ordering::Relaxed) != generation {
                             continue;
@@ -920,13 +900,7 @@ struct TrashResult {
     result: Result<(), String>,
 }
 
-const DEMO_AUTO_INTERVAL: Duration = Duration::from_millis(650);
-
 struct App {
-    demo: bool,
-    demo_seed: u64,
-    demo_auto: bool,
-    demo_next_tick: Option<Instant>,
     access: permission::Access,
     permission_rx: Option<mpsc::Receiver<permission::Access>>,
     pending_scan: bool,
@@ -954,10 +928,6 @@ struct App {
 impl Default for App {
     fn default() -> Self {
         Self {
-            demo: false,
-            demo_seed: 1,
-            demo_auto: false,
-            demo_next_tick: None,
             access: permission::Access::Unverified,
             permission_rx: None,
             pending_scan: false,
@@ -994,66 +964,11 @@ impl App {
     }
 
     fn start(&mut self) {
-        if self.demo {
-            self.reset_demo();
-            return;
-        }
         let (tx, rx) = mpsc::channel();
         self.queue_permission_check(rx);
         std::thread::spawn(move || {
             let _ = tx.send(permission::check());
         });
-    }
-
-    fn reset_demo(&mut self) {
-        self.access = permission::Access::Granted;
-        self.watcher = None;
-        self.watch_rx = None;
-        self.pending_watch_events.clear();
-        self.selected = None;
-        self.demo_seed = 1;
-        self.demo_auto = false;
-        self.demo_next_tick = None;
-        self.message = None;
-        self.pending_scan_result = Some(demo::virtual_scan());
-    }
-
-    fn toggle_demo_auto(&mut self) {
-        self.demo_auto = !self.demo_auto;
-        self.demo_next_tick = self.demo_auto.then(Instant::now);
-    }
-
-    fn next_demo_auto_action(&self) -> demo::DemoAction {
-        let count = self.stats.as_ref().map_or(0, |s| s.total_files);
-        if count < 200 {
-            demo::DemoAction::AddFile
-        } else if count > 1400 {
-            demo::DemoAction::DeleteRandom
-        } else {
-            match self.demo_seed % 3 {
-                0 => demo::DemoAction::AddFile,
-                1 => demo::DemoAction::ResizeRandom,
-                _ => demo::DemoAction::DeleteRandom,
-            }
-        }
-    }
-
-    fn trigger_demo_action(&mut self, action: demo::DemoAction) {
-        let Some(generation) = self.ui_scene.as_ref().map(|s| s.generation) else {
-            return;
-        };
-        let seed = self.demo_seed;
-        self.demo_seed = self.demo_seed.wrapping_add(1);
-        if let Some(worker) = &self.worker
-            && worker.current_generation() == generation
-        {
-            let _ = worker.tx.send(WorkerCmd::DemoAction {
-                generation,
-                action,
-                seed,
-            });
-            self.worker_busy = true;
-        }
     }
 
     fn queue_permission_check(&mut self, rx: mpsc::Receiver<permission::Access>) {
@@ -1078,10 +993,6 @@ impl App {
     }
 
     fn launch_scan(&mut self, ctx: &egui::Context) {
-        if self.demo {
-            self.reset_demo();
-            return;
-        }
         if self.access != permission::Access::Granted {
             return;
         }
@@ -1138,9 +1049,6 @@ impl App {
         self.watch_rx = None;
         self.pending_watch_events.clear();
         self.watch_flush_at = None;
-        if self.demo || root == Path::new(demo::VIRTUAL_ROOT) {
-            return;
-        }
         let (tx, rx) = mpsc::channel();
         let wake_ctx = ctx.clone();
         if let Some(w) = watcher::FsWatcher::start(
@@ -1212,29 +1120,6 @@ impl App {
         else {
             return;
         };
-        if self.demo {
-            // Pure in-memory removal for animation testing: zero disk or Trash I/O.
-            if let Some(worker) = &self.worker
-                && worker.current_generation() == generation
-            {
-                let cmd = if tile.is_folder {
-                    WorkerCmd::RemoveDirectory {
-                        generation,
-                        path: tile.path,
-                        identity: tile.identity,
-                    }
-                } else {
-                    WorkerCmd::RemoveFile {
-                        generation,
-                        path: tile.path,
-                        identity: tile.identity,
-                    }
-                };
-                let _ = worker.tx.send(cmd);
-                self.worker_busy = true;
-            }
-            return;
-        }
         let target_kind = if tile.is_folder {
             file_actions::TargetKind::Directory
         } else {
@@ -1268,7 +1153,7 @@ impl App {
     }
 
     fn reveal(&mut self, id: NodeId) {
-        if self.demo || self.reveal_rx.is_some() {
+        if self.reveal_rx.is_some() {
             return;
         }
         let Some(path) = self
@@ -1706,18 +1591,6 @@ impl App {
         if need_rescan && self.job.is_none() {
             self.launch_scan(ctx);
         }
-        if self.demo
-            && self.demo_auto
-            && self.ui_scene.is_some()
-            && !self.worker_busy
-            && self
-                .demo_next_tick
-                .is_some_and(|deadline| Instant::now() >= deadline)
-        {
-            let action = self.next_demo_auto_action();
-            self.trigger_demo_action(action);
-            self.demo_next_tick = Some(Instant::now() + DEMO_AUTO_INTERVAL);
-        }
     }
 
     fn handle_resize(&mut self, key: ViewportKey, ctx: &egui::Context) {
@@ -1825,9 +1698,7 @@ impl App {
             .frame(egui::Frame::new().fill(PANEL).inner_margin(8.0))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let status = if self.demo {
-                        "虚拟演示 · 零磁盘文件 · 可用顶部按钮或删除选中项测试动画".to_owned()
-                    } else if let Some(job) = &self.job {
+                    let status = if let Some(job) = &self.job {
                         let p = *job.progress.lock().unwrap_or_else(|e| e.into_inner());
                         let suffix = if self.stats.is_none() {
                             ""
@@ -1902,11 +1773,6 @@ impl App {
             || self.watch_flush_at.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(80));
-        } else if self.demo
-            && self.demo_auto
-            && let Some(deadline) = self.demo_next_tick
-        {
-            ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
         }
     }
 
@@ -1972,7 +1838,6 @@ impl App {
 
         let mut reveal = None;
         let mut trash = None;
-        let mut demo_action = None;
         egui::Panel::top("toolbar")
             .frame(egui::Frame::new().fill(PANEL).inner_margin(16.0))
             .show(ui, |ui| {
@@ -1981,77 +1846,34 @@ impl App {
                     ui.text_style_height(&egui::TextStyle::Button) + 2.0 * padding.y;
                 ui.spacing_mut().interact_size.y = control_height;
                 ui.horizontal(|ui| {
-                    if self.demo {
-                        ui.label(RichText::new("虚拟演示").strong().color(ACCENT))
-                            .on_hover_text("纯内存模拟数据，不读写任何真实文件或废纸篓。");
-                        if ui.button("重置演示").clicked() {
-                            self.reset_demo();
-                        }
-                        if ui
-                            .add_enabled(self.ui_scene.is_some(), egui::Button::new("随机新增"))
-                            .clicked()
-                        {
-                            demo_action = Some(demo::DemoAction::AddFile);
-                        }
-                        if ui
-                            .add_enabled(self.ui_scene.is_some(), egui::Button::new("随机改大小"))
-                            .clicked()
-                        {
-                            demo_action = Some(demo::DemoAction::ResizeRandom);
-                        }
-                        if ui
-                            .add_enabled(self.ui_scene.is_some(), egui::Button::new("随机删除"))
-                            .clicked()
-                        {
-                            demo_action = Some(demo::DemoAction::DeleteRandom);
-                        }
-                        if ui
-                            .add_enabled(
-                                self.ui_scene.is_some(),
-                                egui::Button::selectable(self.demo_auto, "自动演示"),
-                            )
-                            .on_hover_text("定时自动触发新增、改大小与删除以持续观察动画")
-                            .clicked()
-                        {
-                            self.toggle_demo_auto();
-                        }
-                    }
-
                     let selected = self.selected_tile().cloned();
-                    if !self.demo
-                        && ui
-                            .add_enabled(
-                                selected.is_some() && self.reveal_rx.is_none(),
-                                egui::Button::new(platform::REVEAL_LABEL),
-                            )
-                            .clicked()
+                    if ui
+                        .add_enabled(
+                            selected.is_some() && self.reveal_rx.is_none(),
+                            egui::Button::new(platform::REVEAL_LABEL),
+                        )
+                        .clicked()
                     {
                         reveal = selected.as_ref().map(|t| t.id);
                     }
-                    let can_show_trash = self.demo
-                        || selected.as_ref().is_none_or(|t| {
-                            t.can_trash
-                                && file_actions::can_move_target(
-                                    &t.path,
-                                    if t.is_folder {
-                                        file_actions::TargetKind::Directory
-                                    } else {
-                                        file_actions::TargetKind::File
-                                    },
-                                )
-                        });
-                    let delete_label = if self.demo {
-                        "删除选中项".to_owned()
-                    } else {
-                        format!("移到{}", platform::TRASH_NAME)
-                    };
+                    let can_show_trash = selected.as_ref().is_none_or(|t| {
+                        t.can_trash
+                            && file_actions::can_move_target(
+                                &t.path,
+                                if t.is_folder {
+                                    file_actions::TargetKind::Directory
+                                } else {
+                                    file_actions::TargetKind::File
+                                },
+                            )
+                    });
                     if can_show_trash
                         && ui
                             .add_enabled(
                                 selected.is_some()
                                     && self.trash_rx.is_none()
                                     && !self.is_streaming_scan(),
-                                egui::Button::new(delete_label),
+                                egui::Button::new(format!("移到{}", platform::TRASH_NAME)),
                             )
                             .clicked()
                     {
@@ -2174,9 +1996,6 @@ impl App {
                 }
             });
 
-        if let Some(action) = demo_action {
-            self.trigger_demo_action(action);
-        }
         if let Some(id) = reveal {
             self.reveal(id);
         }
@@ -2220,23 +2039,12 @@ fn native_options() -> eframe::Result<eframe::NativeOptions> {
 }
 
 fn main() -> eframe::Result {
-    let demo = std::env::args_os().any(|arg| arg == "--demo")
-        || (cfg!(target_os = "macos")
-            && std::env::current_exe()
-                .ok()
-                .and_then(|path| path.file_name().map(|s| s == "visualize-disk-demo"))
-                .unwrap_or(false));
     eframe::run_native(
-        if demo {
-            "Visualize Disk · 演示"
-        } else {
-            "Visualize Disk"
-        },
+        "Visualize Disk",
         native_options()?,
-        Box::new(move |cc| {
+        Box::new(|cc| {
             configure(&cc.egui_ctx);
             let mut app = App::default();
-            app.demo = demo;
             app.start();
             Ok(Box::new(app))
         }),
@@ -2544,54 +2352,6 @@ mod tests {
 
         assert_eq!(total_files, 2, "expected live FSEvents update to add file");
         assert_eq!(tex_after, tex_before, "expected incremental texture patch");
-    }
-
-    #[test]
-    fn virtual_demo_animates_in_memory_without_disk_or_trash() {
-        let ctx = egui::Context::default();
-        configure(&ctx);
-        let mut app = App::default();
-        app.demo = true;
-        app.start();
-        settle(&mut app, &ctx);
-
-        assert!(app.watcher.is_none());
-        let initial_files = app.stats.as_ref().unwrap().total_files;
-        let tex_id = app.ui_scene.as_ref().unwrap().texture.id();
-        assert!(initial_files > 800);
-
-        // Delete a selected tile in Demo -> instant in-memory update, zero trash_rx!
-        let tile_id = *app.ui_scene.as_ref().unwrap().tiles.keys().next().unwrap();
-        app.trash_selected(tile_id);
-        assert!(app.trash_rx.is_none());
-        settle(&mut app, &ctx);
-        assert!(app.stats.as_ref().unwrap().total_files < initial_files);
-        assert_eq!(app.ui_scene.as_ref().unwrap().texture.id(), tex_id);
-
-        // AddFile and ResizeRandom work in-memory on the same texture.
-        let count_after_del = app.stats.as_ref().unwrap().total_files;
-        app.trigger_demo_action(demo::DemoAction::AddFile);
-        settle(&mut app, &ctx);
-        assert_eq!(app.stats.as_ref().unwrap().total_files, count_after_del + 1);
-        assert_eq!(app.ui_scene.as_ref().unwrap().texture.id(), tex_id);
-
-        app.trigger_demo_action(demo::DemoAction::ResizeRandom);
-        settle(&mut app, &ctx);
-        assert_eq!(app.ui_scene.as_ref().unwrap().texture.id(), tex_id);
-
-        app.trigger_demo_action(demo::DemoAction::DeleteRandom);
-        settle(&mut app, &ctx);
-        assert!(app.stats.as_ref().unwrap().total_files <= count_after_del);
-        assert_eq!(app.ui_scene.as_ref().unwrap().texture.id(), tex_id);
-
-        // Reset animates back to initial count on the same texture, and a no-op reset settles cleanly.
-        app.reset_demo();
-        settle(&mut app, &ctx);
-        assert_eq!(app.stats.as_ref().unwrap().total_files, initial_files);
-        assert_eq!(app.ui_scene.as_ref().unwrap().texture.id(), tex_id);
-        app.reset_demo();
-        settle(&mut app, &ctx);
-        assert_eq!(app.stats.as_ref().unwrap().total_files, initial_files);
     }
 
     #[test]

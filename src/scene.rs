@@ -296,11 +296,7 @@ impl SceneTree {
     }
 
     pub fn from_scan(result: ScanResult) -> Self {
-        let real_root = if result.root == Path::new(crate::demo::VIRTUAL_ROOT) {
-            result.root.clone()
-        } else {
-            std::fs::canonicalize(&result.root).unwrap_or_else(|_| result.root.clone())
-        };
+        let real_root = std::fs::canonicalize(&result.root).unwrap_or_else(|_| result.root.clone());
         let root_fact = result
             .directories
             .iter()
@@ -308,14 +304,10 @@ impl SceneTree {
             .cloned();
         let root_identity = root_fact.as_ref().map_or_else(
             || {
-                if result.root == Path::new(crate::demo::VIRTUAL_ROOT) {
-                    FileIdentity::default()
-                } else {
-                    std::fs::symlink_metadata(&result.root)
-                        .ok()
-                        .and_then(|m| FileIdentity::from_path(&result.root, &m).ok())
-                        .unwrap_or_default()
-                }
+                std::fs::symlink_metadata(&result.root)
+                    .ok()
+                    .and_then(|m| FileIdentity::from_path(&result.root, &m).ok())
+                    .unwrap_or_default()
             },
             |f| f.identity,
         );
@@ -856,112 +848,6 @@ impl SceneTree {
         }
 
         Some(dirty)
-    }
-
-    /// Apply an in-memory virtual mutation for Demo animation testing.
-    pub fn apply_demo_action(&mut self, action: crate::demo::DemoAction, seed: u64) -> Vec<usize> {
-        let live_dirs: Vec<usize> = self
-            .dirs
-            .iter()
-            .enumerate()
-            .filter_map(|(i, d)| d.as_ref().map(|_| i))
-            .collect();
-        if live_dirs.is_empty() {
-            return Vec::new();
-        }
-        match action {
-            crate::demo::DemoAction::AddFile => {
-                // Pick a non-root directory if available so local subtree motion is visible.
-                let candidates: Vec<usize> =
-                    live_dirs.iter().copied().filter(|&i| i != 0).collect();
-                let pool = if candidates.is_empty() {
-                    &live_dirs
-                } else {
-                    &candidates
-                };
-                let dir_idx = pool[(seed as usize) % pool.len()];
-                let file_idx = self.dirs[dir_idx].as_ref().map_or(0, |d| d.files.len());
-                let id = self.alloc_id(NodeLoc::file(dir_idx, file_idx));
-                let size = (8 + (seed.wrapping_mul(37) % 160)) * 1024 * 1024;
-                let name =
-                    std::ffi::OsString::from(format!("新增文件-{seed:04}.dat")).into_boxed_os_str();
-                if let Some(dir) = self.dirs[dir_idx].as_mut() {
-                    dir.files.push(FileNode {
-                        id,
-                        name,
-                        size,
-                        identity: FileIdentity {
-                            device: 0xDE00_0001,
-                            inode: (1_000_000 + seed).into(),
-                        },
-                        can_trash: true,
-                    });
-                }
-                self.recompute_upwards(dir_idx);
-                vec![dir_idx]
-            }
-            crate::demo::DemoAction::ResizeRandom => {
-                let with_files: Vec<usize> = live_dirs
-                    .iter()
-                    .copied()
-                    .filter(|&i| self.dirs[i].as_ref().is_some_and(|d| !d.files.is_empty()))
-                    .collect();
-                if with_files.is_empty() {
-                    return Vec::new();
-                }
-                let dir_idx = with_files[(seed as usize) % with_files.len()];
-                if let Some(dir) = self.dirs[dir_idx].as_mut() {
-                    let f_idx = (seed.wrapping_mul(17) as usize) % dir.files.len();
-                    let file = &mut dir.files[f_idx];
-                    if seed % 2 == 0 {
-                        file.size = file.size.saturating_mul(5).min(512 * 1024 * 1024);
-                    } else {
-                        file.size = (file.size / 5).max(256 * 1024);
-                    }
-                }
-                self.recompute_upwards(dir_idx);
-                vec![dir_idx]
-            }
-            crate::demo::DemoAction::DeleteRandom => {
-                // Alternate deleting leaf folders and files.
-                if seed.is_multiple_of(2) {
-                    let folders: Vec<PathBuf> = live_dirs
-                        .iter()
-                        .filter_map(|&i| {
-                            if i == 0 {
-                                return None;
-                            }
-                            let d = self.dirs[i].as_ref()?;
-                            (d.total_files > 0 && d.is_leaf).then(|| d.path.clone())
-                        })
-                        .collect();
-                    if !folders.is_empty() {
-                        let target = &folders[(seed as usize) % folders.len()];
-                        return self.remove_directory(target, FileIdentity::default());
-                    }
-                }
-                let with_files: Vec<usize> = live_dirs
-                    .iter()
-                    .copied()
-                    .filter(|&i| self.dirs[i].as_ref().is_some_and(|d| !d.files.is_empty()))
-                    .collect();
-                if with_files.is_empty() {
-                    return Vec::new();
-                }
-                let dir_idx = with_files[(seed as usize) % with_files.len()];
-                let target = self.dirs[dir_idx].as_ref().and_then(|d| {
-                    let f = d
-                        .files
-                        .get((seed.wrapping_mul(13) as usize) % d.files.len())?;
-                    Some((d.file_path(f), f.identity))
-                });
-                if let Some((path, id)) = target {
-                    self.remove_file(&path, id)
-                } else {
-                    Vec::new()
-                }
-            }
-        }
     }
 
     pub fn tile_info(&self, id: NodeId, rect: Rect) -> Option<TileInfo> {
@@ -2146,106 +2032,6 @@ mod tests {
         // (< skip_tol), so dirty rect stays tiny and local!
         assert!(!diff.dirty_rects.is_empty());
         assert!(diff.dirty_rects.iter().all(|r| r.w < bounds.w * 0.25));
-    }
-
-    #[test]
-    fn demo_mutations_keep_exact_proportions_and_spatial_order() {
-        let bounds = Rect {
-            x: 0.0,
-            y: 0.0,
-            w: 1200.0,
-            h: 800.0,
-        };
-        let canvas_area = bounds.w * bounds.h;
-        let token = AtomicU64::new(1);
-
-        let mut scene = SceneTree::from_scan(crate::demo::virtual_scan());
-        let mut layout = LayoutTree::build(&scene, bounds, 1.0, &token, 1).unwrap();
-
-        // Record initial top-level folder rectangles from root's split tree.
-        let root_rects = |l: &LayoutTree| -> HashMap<SlotKey, Rect> {
-            let root_layout = &l.dirs[&0];
-            root_layout
-                .split_tree
-                .evaluate(bounds)
-                .into_iter()
-                .collect()
-        };
-        let initial_top = root_rects(&layout);
-
-        let actions = [
-            crate::demo::DemoAction::AddFile,
-            crate::demo::DemoAction::ResizeRandom,
-            crate::demo::DemoAction::DeleteRandom,
-            crate::demo::DemoAction::ResizeRandom,
-            crate::demo::DemoAction::AddFile,
-            crate::demo::DemoAction::DeleteRandom,
-        ];
-        for (step, action) in actions.into_iter().enumerate() {
-            let dirty = scene.apply_demo_action(action, step as u64 + 1);
-            let _diff = layout.apply_dirty(&scene, &dirty, 1.0, &token, 1).unwrap();
-
-            let now_top = root_rects(&layout);
-            let total_bytes = scene.total_bytes() as f32;
-            assert!(total_bytes > 0.0);
-
-            // 1. Every top-level folder area must reflect its real byte share!
-            for (&key, &rect) in &now_top {
-                if let SlotKey::Subdir(idx) = key
-                    && let Some(dir) = scene.dirs[idx as usize].as_ref()
-                {
-                    let expected_share = dir.total_bytes.max(1) as f32 / total_bytes;
-                    let actual_share = (rect.w * rect.h) / canvas_area;
-                    assert!(
-                        (actual_share - expected_share).abs() < 1e-3,
-                        "step={step}: dir {} share {actual_share} != expected {expected_share}",
-                        dir.path.display()
-                    );
-                }
-            }
-
-            // 2. Relative spatial ordering of every surviving top-level pair must never flip!
-            let surviving: Vec<SlotKey> = initial_top
-                .keys()
-                .copied()
-                .filter(|k| now_top.contains_key(k))
-                .collect();
-            for &k1 in &surviving {
-                for &k2 in &surviving {
-                    if k1 == k2 {
-                        continue;
-                    }
-                    let (b1, b2) = (initial_top[&k1], initial_top[&k2]);
-                    let (a1, a2) = (now_top[&k1], now_top[&k2]);
-                    let was_left = b1.x + b1.w <= b2.x + 1e-2;
-                    let was_right = b2.x + b2.w <= b1.x + 1e-2;
-                    let was_above = b1.y + b1.h <= b2.y + 1e-2;
-                    let was_below = b2.y + b2.h <= b1.y + 1e-2;
-                    let is_left = a1.x + a1.w <= a2.x + 1e-1;
-                    let is_right = a2.x + a2.w <= a1.x + 1e-1;
-                    let is_above = a1.y + a1.h <= a2.y + 1e-1;
-                    let is_below = a2.y + a2.h <= a1.y + 1e-1;
-                    if was_left && !was_above && !was_below {
-                        assert!(is_left, "step={step}: horizontal order flipped");
-                    }
-                    if was_above && !was_left && !was_right {
-                        assert!(is_above, "step={step}: vertical order flipped");
-                    }
-                    if was_left && was_above {
-                        assert!(
-                            (is_left || is_above) && !is_right && !is_below,
-                            "step={step}: top-left/bottom-right order flipped"
-                        );
-                    }
-                    if was_left && was_below {
-                        assert!(
-                            (is_left || is_below) && !is_right && !is_above,
-                            "step={step}: bottom-left/top-right order flipped"
-                        );
-                    }
-                }
-            }
-        }
     }
 
     #[test]
