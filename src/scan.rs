@@ -701,6 +701,8 @@ pub(crate) struct DirectorySnapshot {
     pub identity: FileIdentity,
     pub enumeration_complete: bool,
     pub excluded: bool,
+    /// Some children were excluded from `subdirs` by the scanner.
+    pub has_untracked_subdirectories: bool,
     pub files: Vec<FileEntry>,
     pub subdirs: Vec<(PathBuf, FileIdentity)>,
 }
@@ -758,6 +760,7 @@ pub(crate) fn scan_single_directory(
             identity,
             enumeration_complete: false,
             excluded: true,
+            has_untracked_subdirectories: false,
             files: Vec::new(),
             subdirs: Vec::new(),
         }));
@@ -776,6 +779,7 @@ pub(crate) fn scan_single_directory(
             identity,
             enumeration_complete: false,
             excluded: false,
+            has_untracked_subdirectories: false,
             files: Vec::new(),
             subdirs: Vec::new(),
         }));
@@ -800,7 +804,8 @@ pub(crate) fn scan_single_directory(
                         &file.path, root, real_root,
                     ))));
     }
-    let subdirs = report
+    let directory_count = report.directories.len();
+    let subdirs: Vec<_> = report
         .directories
         .into_iter()
         .filter(|child| {
@@ -822,6 +827,7 @@ pub(crate) fn scan_single_directory(
         identity,
         enumeration_complete,
         excluded: false,
+        has_untracked_subdirectories: subdirs.len() < directory_count,
         files: report.files,
         subdirs,
     }))
@@ -1678,7 +1684,7 @@ mod tests {
         fs::create_dir_all(temp.0.join("branch/empty")).unwrap();
         fs::create_dir_all(temp.0.join("leaf")).unwrap();
         fs::write(temp.0.join("branch/a"), b"a").unwrap();
-        fs::write(temp.0.join("leaf/b"), b"b").unwrap();
+        fs::write(temp.0.join("leaf/b"), []).unwrap();
         let result = scan(
             temp.0.clone(),
             Arc::new(AtomicBool::new(false)),
@@ -1693,14 +1699,13 @@ mod tests {
                 .unwrap()
                 .parent_is_leaf
         );
-        assert!(
-            result
-                .files
-                .iter()
-                .find(|f| f.path.ends_with("leaf/b"))
-                .unwrap()
-                .parent_is_leaf
-        );
+        let leaf_file = result
+            .files
+            .iter()
+            .find(|f| f.path.ends_with("leaf/b"))
+            .unwrap();
+        assert!(leaf_file.parent_is_leaf);
+        assert_eq!(leaf_file.size, 0);
     }
 
     #[cfg(unix)]

@@ -3,9 +3,9 @@
 //! Invariant: `LayoutTree` always holds the scan root container with the full
 //! canvas bounds and a persistent binary space-partitioning `SplitTree` per
 //! directory. Every filesystem mutation (delete, add, resize, directory
-//! collapse/expand, rescan diff, or FSEvents batch) propagates exact byte
+//! collapse/expand, rescan diff, or FSEvents batch) propagates aggregate
 //! weights up to root and re-evaluates through the SAME split trees so:
-//! 1. Every file and folder reflects its true proportion of the total size.
+//! 1. Every tile reflects its proportion of the selected metric.
 //! 2. Surviving items never reorder or flip orientation, preserving spatial memory.
 use crate::{
     file_actions,
@@ -25,11 +25,19 @@ use std::{
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct NodeId(pub u32);
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LayoutMode {
+    #[default]
+    Size,
+    FileCount,
+}
+
 #[derive(Clone, Debug)]
 pub struct TileInfo {
     pub id: NodeId,
     pub path: PathBuf,
     pub size: u64,
+    pub file_count: usize,
     pub identity: FileIdentity,
     pub is_folder: bool,
     pub can_trash: bool,
@@ -54,6 +62,7 @@ struct DirNode {
     identity: FileIdentity,
     enumeration_complete: bool,
     has_subdirectories: bool,
+    has_untracked_subdirectories: bool,
     excluded: bool,
     files: Vec<FileNode>,
     subdirs: Vec<usize>,
@@ -61,6 +70,7 @@ struct DirNode {
     direct_file_bytes: u64,
     total_bytes: u64,
     total_files: usize,
+    leaf_files: usize,
     is_leaf: bool,
     direct_can_trash: bool,
 }
@@ -143,12 +153,14 @@ impl SceneTree {
             identity,
             enumeration_complete,
             has_subdirectories: false,
+            has_untracked_subdirectories: false,
             excluded,
             files: Vec::new(),
             subdirs: Vec::new(),
             direct_file_bytes: 0,
             total_bytes: 0,
             total_files: 0,
+            leaf_files: 0,
             is_leaf: false,
             direct_can_trash: false,
         };
@@ -441,16 +453,19 @@ impl SceneTree {
         }
         let mut total_bytes = direct_bytes;
         let mut total_files = dir.files.len();
+        let mut leaf_files = 0usize;
         for &child in &dir.subdirs {
             if let Some(c) = self.dirs[child].as_ref() {
                 total_bytes = total_bytes.saturating_add(c.total_bytes);
                 total_files = total_files.saturating_add(c.total_files);
+                leaf_files = leaf_files.saturating_add(c.leaf_files);
             }
         }
         let is_root = idx == 0;
         let is_leaf = dir.enumeration_complete
             && !dir.excluded
             && !dir.has_subdirectories
+            && !dir.has_untracked_subdirectories
             && dir.subdirs.is_empty();
         let direct_can_trash = !is_root
             && all_files_trashable
@@ -460,6 +475,7 @@ impl SceneTree {
             dir.direct_file_bytes = direct_bytes;
             dir.total_bytes = total_bytes;
             dir.total_files = total_files;
+            dir.leaf_files = if is_leaf { total_files } else { leaf_files };
             dir.is_leaf = is_leaf;
             dir.direct_can_trash = direct_can_trash;
         }
@@ -496,6 +512,10 @@ impl SceneTree {
 
     pub fn total_bytes(&self) -> u64 {
         self.dirs[0].as_ref().map_or(0, |d| d.total_bytes)
+    }
+
+    pub fn leaf_files(&self) -> usize {
+        self.dirs[0].as_ref().map_or(0, |d| d.leaf_files)
     }
 
     /// Remove a single file after Trash confirmation. Returns dirty dir indices.
@@ -648,6 +668,7 @@ impl SceneTree {
                 dir.subdirs.clear();
                 dir.excluded = true;
                 dir.enumeration_complete = false;
+                dir.has_untracked_subdirectories = false;
             }
             if changed {
                 self.recompute_upwards(dir_idx);
@@ -660,10 +681,12 @@ impl SceneTree {
         if let Some(dir) = self.dirs[dir_idx].as_mut() {
             if dir.identity != snapshot.identity
                 || dir.enumeration_complete != snapshot.enumeration_complete
+                || dir.has_untracked_subdirectories != snapshot.has_untracked_subdirectories
                 || dir.excluded
             {
                 dir.identity = snapshot.identity;
                 dir.enumeration_complete = snapshot.enumeration_complete;
+                dir.has_untracked_subdirectories = snapshot.has_untracked_subdirectories;
                 dir.excluded = false;
                 changed = true;
             }
@@ -754,8 +777,10 @@ impl SceneTree {
             }
         }
         if let Some(dir) = self.dirs[dir_idx].as_mut() {
+            let has_subdirectories = !kept_subdirs.is_empty();
+            changed |= dir.has_subdirectories != has_subdirectories;
             dir.subdirs = kept_subdirs;
-            dir.has_subdirectories = !dir.subdirs.is_empty();
+            dir.has_subdirectories = has_subdirectories;
         }
         for (sub_path, sub_id) in new_subdir_map {
             if !self.dir_by_path.contains_key(&sub_path) {
@@ -799,7 +824,6 @@ impl SceneTree {
             if fact.path != self.root
                 && let Some(parent) = fact.path.parent()
                 && parent.starts_with(&self.root)
-                && !fact.excluded
             {
                 subdirs_by_dir
                     .entry(parent.to_path_buf())
@@ -820,12 +844,15 @@ impl SceneTree {
         let mut dirty = Vec::new();
         for path in all_paths {
             let fact = facts_by_path.get(&path);
+            let subdirs = subdirs_by_dir.remove(&path).unwrap_or_default();
             let snap = DirectorySnapshot {
                 identity: fact.map_or_else(FileIdentity::default, |f| f.identity),
                 enumeration_complete: fact.is_none_or(|f| f.enumeration_complete),
                 excluded: fact.is_some_and(|f| f.excluded),
+                has_untracked_subdirectories: subdirs.is_empty()
+                    && fact.is_some_and(|f| f.has_subdirectories),
                 files: files_by_dir.remove(&path).unwrap_or_default(),
-                subdirs: subdirs_by_dir.remove(&path).unwrap_or_default(),
+                subdirs,
             };
             let (d, _) = self.apply_dir_snapshot(&path, Some(snap));
             dirty.extend(d);
@@ -861,6 +888,7 @@ impl SceneTree {
                 id,
                 path: dir.path.clone(),
                 size: dir.total_bytes,
+                file_count: dir.total_files,
                 identity: dir.identity,
                 is_folder: true,
                 can_trash: dir.is_leaf && dir.direct_can_trash,
@@ -872,6 +900,7 @@ impl SceneTree {
             id,
             path: dir.file_path(file),
             size: file.size,
+            file_count: 1,
             identity: file.identity,
             is_folder: false,
             can_trash: file.can_trash,
@@ -922,21 +951,24 @@ pub struct LayoutDiff {
 pub struct LayoutTree {
     pub bounds: Rect,
     pub pixel_size: f32,
+    pub mode: LayoutMode,
     dirs: HashMap<usize, DirLayout>,
 }
 
 impl LayoutTree {
-    /// Build the initial hybrid layout tree.
+    /// Build the layout using the selected metric.
     pub fn build(
         scene: &SceneTree,
         bounds: Rect,
         pixel_size: f32,
+        mode: LayoutMode,
         token: &AtomicU64,
         generation: u64,
     ) -> Option<Self> {
         let mut tree = Self {
             bounds,
             pixel_size,
+            mode,
             dirs: HashMap::new(),
         };
         if !tree.build_subtree(scene, 0, bounds, 0, token, generation) {
@@ -978,9 +1010,9 @@ impl LayoutTree {
                 continue;
             }
 
-            let items = collect_dir_items(scene, dir_idx);
+            let items = collect_dir_items(scene, dir_idx, self.mode);
             let (platform, content, next_depth) =
-                compute_platform(dir_idx, bounds, depth, self.pixel_size, &items);
+                compute_platform(dir_idx, bounds, depth, self.pixel_size, &items, self.mode);
 
             let mut laid_tiles = Vec::new();
             let mut laid_children = Vec::new();
@@ -993,7 +1025,7 @@ impl LayoutTree {
                 let meta: HashMap<SlotKey, VisualItem> =
                     items.iter().map(|&(k, v, _)| (k, v)).collect();
                 for (key, rect) in tree.evaluate(content) {
-                    match resolve_visual_item(scene, meta[&key], rect, self.pixel_size) {
+                    match resolve_visual_item(scene, meta[&key], rect, self.pixel_size, self.mode) {
                         VisualItem::File(id, color) | VisualItem::FolderTile(id, color) => {
                             laid_tiles.push(LaidOutTile {
                                 key,
@@ -1153,9 +1185,15 @@ impl LayoutTree {
 
             // Case 2: Live directory container.
             let is_dirty = dirty_set.contains(&dir_idx);
-            let items = collect_dir_items(scene, dir_idx);
-            let (platform, new_content, next_depth) =
-                compute_platform(dir_idx, new_bounds, depth, self.pixel_size, &items);
+            let items = collect_dir_items(scene, dir_idx, self.mode);
+            let (platform, new_content, next_depth) = compute_platform(
+                dir_idx,
+                new_bounds,
+                depth,
+                self.pixel_size,
+                &items,
+                self.mode,
+            );
 
             if let Some(existing) = self.dirs.get(&dir_idx) {
                 let bounds_same = bounds_within_tol(existing.bounds, new_bounds, skip_tol);
@@ -1188,7 +1226,7 @@ impl LayoutTree {
                 let mut laid_children = Vec::new();
 
                 for (key, to) in split_tree.evaluate(new_content) {
-                    match resolve_visual_item(scene, meta[&key], to, self.pixel_size) {
+                    match resolve_visual_item(scene, meta[&key], to, self.pixel_size, self.mode) {
                         VisualItem::File(id, color) | VisualItem::FolderTile(id, color) => {
                             laid_tiles.push(LaidOutTile {
                                 key,
@@ -1232,7 +1270,7 @@ impl LayoutTree {
 
             // Subcase 2b: Existing directory container being synchronized in-place.
             let old_platform = existing.platform;
-            let old_content = old_platform.map_or(existing.bounds, |p| p.top);
+            let old_content = layout_content(existing.bounds, old_platform, self.mode);
             let outer_moved = !bounds_within_tol(existing.bounds, new_bounds, skip_tol)
                 || old_platform.is_some() != platform.is_some()
                 || existing.depth != depth;
@@ -1352,6 +1390,7 @@ impl LayoutTree {
                             meta[&entry.key],
                             entry.to,
                             self.pixel_size,
+                            self.mode,
                         ) {
                             VisualItem::File(id, color) | VisualItem::FolderTile(id, color) => {
                                 laid_tiles.push(LaidOutTile {
@@ -1389,6 +1428,7 @@ impl LayoutTree {
                             meta[&entry.key],
                             entry.to,
                             self.pixel_size,
+                            self.mode,
                         ) {
                             VisualItem::File(id, color) | VisualItem::FolderTile(id, color) => {
                                 // Check if a previously expanded SubdirContainer refolded into a FolderTile!
@@ -1607,8 +1647,10 @@ fn resolve_visual_item(
     item: VisualItem,
     rect: Rect,
     pixel_size: f32,
+    mode: LayoutMode,
 ) -> VisualItem {
-    if let VisualItem::SubdirContainer(child_idx) = item
+    if mode == LayoutMode::Size
+        && let VisualItem::SubdirContainer(child_idx) = item
         && is_subpixel_container(rect, pixel_size)
         && let Some(c) = scene.dirs.get(child_idx).and_then(|d| d.as_ref())
     {
@@ -1617,49 +1659,59 @@ fn resolve_visual_item(
     item
 }
 
-fn collect_dir_items(scene: &SceneTree, dir_idx: usize) -> Vec<(SlotKey, VisualItem, u64)> {
+fn collect_dir_items(
+    scene: &SceneTree,
+    dir_idx: usize,
+    mode: LayoutMode,
+) -> Vec<(SlotKey, VisualItem, u64)> {
     let Some(dir) = scene.dirs.get(dir_idx).and_then(|d| d.as_ref()) else {
         return Vec::new();
     };
-    let mut items = Vec::with_capacity(dir.files.len() + dir.subdirs.len());
-    let dir_color = dir.color;
-
     if dir_idx == 0 && dir.is_leaf {
-        if !dir.files.is_empty() {
-            items.push((
-                SlotKey::SelfFiles,
-                VisualItem::FolderTile(dir.id, dir_color),
-                dir.direct_file_bytes.max(1),
-            ));
+        if dir.files.is_empty() {
+            return Vec::new();
         }
-        return items;
+        let weight = match mode {
+            LayoutMode::Size => dir.direct_file_bytes.max(1),
+            LayoutMode::FileCount => dir.leaf_files as u64,
+        };
+        return vec![(
+            SlotKey::SelfFiles,
+            VisualItem::FolderTile(dir.id, dir.color),
+            weight,
+        )];
     }
 
-    for f in &dir.files {
-        items.push((
+    let direct_files = match mode {
+        LayoutMode::Size => dir.files.as_slice(),
+        LayoutMode::FileCount => &[],
+    };
+    let mut items = Vec::with_capacity(direct_files.len() + dir.subdirs.len());
+    items.extend(direct_files.iter().map(|f| {
+        (
             SlotKey::File(f.id),
-            VisualItem::File(f.id, dir_color),
+            VisualItem::File(f.id, dir.color),
             f.size.max(1),
-        ));
-    }
+        )
+    }));
     for &child in &dir.subdirs {
-        if let Some(c) = scene.dirs[child].as_ref()
-            && c.total_files > 0
-        {
-            if c.is_leaf {
-                items.push((
-                    SlotKey::Subdir(child as u32),
-                    VisualItem::FolderTile(c.id, c.color),
-                    c.direct_file_bytes.max(1),
-                ));
-            } else {
-                items.push((
-                    SlotKey::Subdir(child as u32),
-                    VisualItem::SubdirContainer(child),
-                    c.total_bytes.max(1),
-                ));
-            }
+        let Some(c) = scene.dirs[child].as_ref() else {
+            continue;
+        };
+        let weight = match mode {
+            LayoutMode::Size if c.total_files == 0 => 0,
+            LayoutMode::Size => c.total_bytes.max(1),
+            LayoutMode::FileCount => c.leaf_files as u64,
+        };
+        if weight == 0 {
+            continue;
         }
+        let item = if c.is_leaf {
+            VisualItem::FolderTile(c.id, c.color)
+        } else {
+            VisualItem::SubdirContainer(child)
+        };
+        items.push((SlotKey::Subdir(child as u32), item, weight));
     }
     items
 }
@@ -1670,6 +1722,7 @@ fn compute_platform(
     depth: u8,
     pixel_size: f32,
     items: &[(SlotKey, VisualItem, u64)],
+    mode: LayoutMode,
 ) -> (Option<Platform>, Rect, u8) {
     let below_root = dir_idx != 0;
     let container_count = items
@@ -1681,13 +1734,21 @@ fn compute_platform(
     let platform = (below_root && !unary)
         .then(|| Platform::new(bounds, platform_color(depth), depth, pixel_size))
         .flatten();
-    let content = platform.map_or(bounds, |p| p.top);
+    let content = layout_content(bounds, platform, mode);
     let next_depth = if below_root {
         depth.saturating_add(u8::from(platform.is_some()))
     } else {
         0
     };
     (platform, content, next_depth)
+}
+
+fn layout_content(bounds: Rect, platform: Option<Platform>, mode: LayoutMode) -> Rect {
+    match mode {
+        LayoutMode::Size => platform.map_or(bounds, |p| p.top),
+        // Platform lighting marks the directory without reducing its tile area.
+        LayoutMode::FileCount => bounds,
+    }
 }
 
 fn platform_color(depth: u8) -> Color32 {
@@ -1860,6 +1921,105 @@ mod tests {
     }
 
     #[test]
+    fn file_count_layout_uses_leaf_folders_and_exact_count_proportions() {
+        let scan = make_scan(&[
+            ("/disk/root-file", 500, false),
+            ("/disk/a/large", 1_000_000, true),
+            ("/disk/b/parent-file", 200, false),
+            ("/disk/b/deeper/empty1", 0, true),
+            ("/disk/b/deeper/empty2", 0, true),
+            ("/disk/b/deeper/empty3", 0, true),
+            ("/disk/b/other/empty", 0, true),
+        ]);
+        let scene = SceneTree::from_scan(scan);
+        let bounds = Rect {
+            w: 1000.0,
+            h: 600.0,
+            ..Rect::default()
+        };
+        let token = AtomicU64::new(1);
+        let layout =
+            LayoutTree::build(&scene, bounds, 1.0, LayoutMode::FileCount, &token, 1).unwrap();
+        let tiles = layout.collect_visible_tiles(&scene);
+
+        assert_eq!(scene.total_files(), 7);
+        assert_eq!(scene.leaf_files(), 5);
+        assert_eq!(tiles.len(), 3);
+        for (path, count) in [("/disk/a", 1), ("/disk/b/deeper", 3), ("/disk/b/other", 1)] {
+            let tile = tiles.values().find(|t| t.path == Path::new(path)).unwrap();
+            assert!(tile.is_folder);
+            assert_eq!(tile.file_count, count);
+            let area_fraction = tile.rect.w * tile.rect.h / (bounds.w * bounds.h);
+            assert!((area_fraction - count as f32 / 5.0).abs() < 1e-5);
+        }
+
+        let (entries, platforms) = layout.collect_region(bounds);
+        assert_eq!(platforms.len(), 1);
+        let size = [500, 300];
+        let shaded = layout.raster_full(size, &token, 1).unwrap();
+        let flat = render::raster_region(&entries, &[], bounds, size, [0, 0, 500, 300], &token, 1)
+            .unwrap();
+        assert_ne!(shaded.image.pixels, flat.image.pixels);
+        assert_eq!(shaded.owners, flat.owners);
+    }
+
+    #[test]
+    fn file_count_layout_updates_as_folders_empty_and_become_leaves() {
+        let scan = make_scan(&[
+            ("/disk/root-file", 8, false),
+            ("/disk/child/empty", 0, true),
+        ]);
+        let mut root_snapshot = DirectorySnapshot {
+            identity: scan.directories[0].identity,
+            enumeration_complete: true,
+            excluded: false,
+            has_untracked_subdirectories: true,
+            files: vec![scan.files[0].clone()],
+            subdirs: vec![(
+                scan.directories[1].path.clone(),
+                scan.directories[1].identity,
+            )],
+        };
+        let mut scene = SceneTree::from_scan(scan);
+        let bounds = Rect {
+            w: 1000.0,
+            h: 600.0,
+            ..Rect::default()
+        };
+        let token = AtomicU64::new(1);
+        let mut layout =
+            LayoutTree::build(&scene, bounds, 1.0, LayoutMode::FileCount, &token, 1).unwrap();
+        let child_id = *layout.collect_visible_tiles(&scene).keys().next().unwrap();
+
+        let dirty = scene.remove_file(Path::new("/disk/child/empty"), FileIdentity::default());
+        let diff = layout.apply_dirty(&scene, &dirty, 1.0, &token, 1).unwrap();
+        assert_eq!(scene.leaf_files(), 0);
+        assert_eq!(diff.removed_ids, vec![child_id]);
+        assert!(layout.collect_visible_tiles(&scene).is_empty());
+
+        let root = scene.root.clone();
+        let (dirty, _) = scene.apply_dir_snapshot(&root, Some(root_snapshot.clone()));
+        layout.apply_dirty(&scene, &dirty, 1.0, &token, 1).unwrap();
+        let dirty = scene.remove_directory(Path::new("/disk/child"), FileIdentity::default());
+        layout.apply_dirty(&scene, &dirty, 1.0, &token, 1).unwrap();
+        assert_eq!(scene.leaf_files(), 0);
+        assert!(layout.collect_visible_tiles(&scene).is_empty());
+
+        root_snapshot.has_untracked_subdirectories = false;
+        root_snapshot.subdirs.clear();
+        let (dirty, _) = scene.apply_dir_snapshot(&root, Some(root_snapshot));
+        let diff = layout.apply_dirty(&scene, &dirty, 1.0, &token, 1).unwrap();
+        assert_eq!(scene.leaf_files(), 1);
+        let [root_tile] = diff.upserted_tiles.as_slice() else {
+            panic!("expected one root folder tile");
+        };
+        assert_eq!(root_tile.path, scene.root);
+        assert_eq!(root_tile.file_count, 1);
+        assert_eq!(root_tile.rect, bounds);
+        assert!(!root_tile.can_trash);
+    }
+
+    #[test]
     fn file_deletion_updates_global_proportions_and_preserves_spatial_order() {
         let scan = make_scan(&[
             ("/disk/a/f1", 500, false),
@@ -1874,7 +2034,8 @@ mod tests {
             h: 600.0,
         };
         let token = AtomicU64::new(1);
-        let mut layout = LayoutTree::build(&scene, bounds, 1.0, &token, 1).unwrap();
+        let mut layout =
+            LayoutTree::build(&scene, bounds, 1.0, LayoutMode::Size, &token, 1).unwrap();
         let before = layout.collect_visible_tiles(&scene);
         let sub_before = before
             .values()
@@ -1937,7 +2098,8 @@ mod tests {
             h: 600.0,
         };
         let token = AtomicU64::new(1);
-        let mut layout = LayoutTree::build(&scene, bounds, 1.0, &token, 1).unwrap();
+        let mut layout =
+            LayoutTree::build(&scene, bounds, 1.0, LayoutMode::Size, &token, 1).unwrap();
         let before: HashMap<PathBuf, Rect> = layout
             .collect_visible_tiles(&scene)
             .into_values()
@@ -1952,6 +2114,7 @@ mod tests {
             },
             enumeration_complete: true,
             excluded: false,
+            has_untracked_subdirectories: false,
             files: vec![scan::FileEntry {
                 path: PathBuf::from("/disk/d/k1"),
                 parent: Arc::from(Path::new("/disk/d")),
@@ -2024,7 +2187,8 @@ mod tests {
             h: 600.0,
         };
         let token = AtomicU64::new(1);
-        let mut layout = LayoutTree::build(&scene, bounds, 1.0, &token, 1).unwrap();
+        let mut layout =
+            LayoutTree::build(&scene, bounds, 1.0, LayoutMode::Size, &token, 1).unwrap();
 
         let dirty = scene.remove_file(Path::new("/disk/a/f1"), FileIdentity::default());
         let diff = layout.apply_dirty(&scene, &dirty, 1.0, &token, 1).unwrap();
@@ -2045,7 +2209,8 @@ mod tests {
             h: 600.0,
         };
         let token = AtomicU64::new(1);
-        let mut layout = LayoutTree::build(&scene, bounds, 1.0, &token, 1).unwrap();
+        let mut layout =
+            LayoutTree::build(&scene, bounds, 1.0, LayoutMode::Size, &token, 1).unwrap();
 
         // Delete leaf1 -> leaf2 expands cleanly across root.
         let dirty = scene.remove_directory(Path::new("/disk/leaf1"), FileIdentity::default());
@@ -2064,6 +2229,7 @@ mod tests {
             identity: scene.root_identity,
             enumeration_complete: true,
             excluded: false,
+            has_untracked_subdirectories: false,
             files: vec![scan::FileEntry {
                 path: PathBuf::from("/disk/reborn.bin"),
                 parent: Arc::from(Path::new("/disk")),
@@ -2096,7 +2262,8 @@ mod tests {
             h: 600.0,
         };
         let token = AtomicU64::new(1);
-        let mut layout = LayoutTree::build(&scene, bounds, 1.0, &token, 1).unwrap();
+        let mut layout =
+            LayoutTree::build(&scene, bounds, 1.0, LayoutMode::Size, &token, 1).unwrap();
         assert_eq!(layout.collect_visible_tiles(&scene).len(), 2);
 
         // Create a subdirectory inside `a` -> `a` stops being a leaf and unfolds!
@@ -2107,6 +2274,7 @@ mod tests {
             },
             enumeration_complete: true,
             excluded: false,
+            has_untracked_subdirectories: false,
             files: vec![scan::FileEntry {
                 path: PathBuf::from("/disk/a/f1"),
                 parent: Arc::from(Path::new("/disk/a")),
@@ -2139,6 +2307,7 @@ mod tests {
             },
             enumeration_complete: true,
             excluded: false,
+            has_untracked_subdirectories: false,
             files: vec![scan::FileEntry {
                 path: PathBuf::from("/disk/a/sub/deep"),
                 parent: Arc::from(Path::new("/disk/a/sub")),
@@ -2181,7 +2350,8 @@ mod tests {
         };
         let size = [400, 300];
         let token = AtomicU64::new(1);
-        let mut layout = LayoutTree::build(&scene, bounds, 1.0, &token, 1).unwrap();
+        let mut layout =
+            LayoutTree::build(&scene, bounds, 1.0, LayoutMode::Size, &token, 1).unwrap();
         let initial = layout.raster_full(size, &token, 1).unwrap();
         let mut grid = render::OwnerGrid::from_patch(bounds, &initial);
 
@@ -2276,7 +2446,8 @@ mod tests {
             0,
             &[("d0", 10, 50_000), ("d1", 11, 10_000), ("d2", 12, 5_000)],
         ));
-        let mut layout = LayoutTree::build(&scene, bounds, 1.0, &token, 1).unwrap();
+        let mut layout =
+            LayoutTree::build(&scene, bounds, 1.0, LayoutMode::Size, &token, 1).unwrap();
 
         // Simulate 15 streaming batches where multiple dirs grow at different
         // rates (d2 and d5 become large, 15 new dirs arrive mid-scan).
@@ -2317,7 +2488,7 @@ mod tests {
             .map(|t| (t.path, t.rect))
             .collect();
 
-        let fresh_opt = LayoutTree::build(&scene, bounds, 1.0, &token, 1)
+        let fresh_opt = LayoutTree::build(&scene, bounds, 1.0, LayoutMode::Size, &token, 1)
             .unwrap()
             .collect_visible_tiles(&scene);
         let fresh_wa = weighted_aspect(fresh_opt.values().map(|t| t.rect));
@@ -2364,7 +2535,8 @@ mod tests {
             h: 600.0,
         };
         let token = AtomicU64::new(1);
-        let mut layout = LayoutTree::build(&scene, bounds, 1.0, &token, 1).unwrap();
+        let mut layout =
+            LayoutTree::build(&scene, bounds, 1.0, LayoutMode::Size, &token, 1).unwrap();
         let tiny_idx = scene.dir_by_path[Path::new("/disk/tiny")];
         assert!(
             !layout.dirs.contains_key(&tiny_idx),

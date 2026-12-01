@@ -10,7 +10,7 @@ mod treemap;
 mod watcher;
 
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText, Sense, Vec2};
-use scene::{NodeId, TileInfo};
+use scene::{LayoutMode, NodeId, TileInfo};
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     hash::{Hash, Hasher},
@@ -160,7 +160,7 @@ fn tooltip_size(size: u64, folder: bool) -> String {
     }
 }
 
-fn show_tile_tooltip(response: &egui::Response, tile: &TileInfo) {
+fn show_tile_tooltip(response: &egui::Response, tile: &TileInfo, mode: LayoutMode) {
     if !response.enabled() || tooltip_pointer(response).is_none() {
         return;
     }
@@ -176,6 +176,10 @@ fn show_tile_tooltip(response: &egui::Response, tile: &TileInfo) {
             .x
     });
     let width = natural.max(220.0).min(360.0).min(available);
+    let metric = match mode {
+        LayoutMode::Size => tooltip_size(tile.size, tile.is_folder),
+        LayoutMode::FileCount => format!("{} 个文件", tile.file_count),
+    };
     egui::Tooltip::for_widget(response)
         .at_pointer()
         .width(width)
@@ -199,15 +203,12 @@ fn show_tile_tooltip(response: &egui::Response, tile: &TileInfo) {
                     job
                 };
                 fonts.layout_job(layout(name.into_owned(), 15.0)).size().y
-                    + fonts
-                        .layout_job(layout(tooltip_size(tile.size, tile.is_folder), 14.0))
-                        .size()
-                        .y
+                    + fonts.layout_job(layout(metric.clone(), 14.0)).size().y
                     + fonts.layout_job(layout(path, 14.0)).size().y
             }) + 2.0 * ui.spacing().item_spacing.y;
             let max_height = (ui.ctx().content_rect().height() * 0.5 - 50.0).max(1.0);
             if content_height <= max_height {
-                tile_tooltip_content(ui, tile);
+                tile_tooltip_content(ui, tile, &metric);
                 return;
             }
             let scroll_id = egui::Id::unique(("file-tooltip-scroll", &tile.path));
@@ -221,7 +222,7 @@ fn show_tile_tooltip(response: &egui::Response, tile: &TileInfo) {
                 .max_height(max_height)
                 .auto_shrink([false, true])
                 .vertical_scroll_offset((previous_offset - wheel).max(0.0))
-                .show(ui, |ui| tile_tooltip_content(ui, tile));
+                .show(ui, |ui| tile_tooltip_content(ui, tile, &metric));
             ui.ctx()
                 .data_mut(|data| data.insert_temp(scroll_id, content.state.clamped_offset().y));
             if content.content_size.y > content.inner_rect.height() {
@@ -230,7 +231,7 @@ fn show_tile_tooltip(response: &egui::Response, tile: &TileInfo) {
         });
 }
 
-fn tile_tooltip_content(ui: &mut egui::Ui, tile: &TileInfo) {
+fn tile_tooltip_content(ui: &mut egui::Ui, tile: &TileInfo, metric: &str) {
     wrapped_text(
         ui,
         tile.path
@@ -241,7 +242,7 @@ fn tile_tooltip_content(ui: &mut egui::Ui, tile: &TileInfo) {
         15.0,
         TEXT,
     );
-    ui.label(tooltip_size(tile.size, tile.is_folder));
+    ui.label(metric);
     let path = wrap_path(ui.ctx(), &tile.path.to_string_lossy(), ui.available_width());
     wrapped_text(ui, path, 14.0, MUTED);
 }
@@ -310,10 +311,20 @@ struct SceneStats {
     root: PathBuf,
     real_root: PathBuf,
     total_files: usize,
+    leaf_files: usize,
     total_bytes: u64,
     skipped: u64,
     errors: Vec<String>,
     elapsed: Duration,
+}
+
+impl SceneStats {
+    fn displayed_files(&self, mode: LayoutMode) -> usize {
+        match mode {
+            LayoutMode::Size => self.total_files,
+            LayoutMode::FileCount => self.leaf_files,
+        }
+    }
 }
 
 enum WorkerCmd {
@@ -323,6 +334,7 @@ enum WorkerCmd {
         bounds: treemap::Rect,
         physical_size: [usize; 2],
         reconcile: bool,
+        mode: LayoutMode,
     },
     StartStream {
         generation: u64,
@@ -337,6 +349,11 @@ enum WorkerCmd {
         bounds: treemap::Rect,
         physical_size: [usize; 2],
         finished: bool,
+        mode: LayoutMode,
+    },
+    SetLayoutMode {
+        generation: u64,
+        mode: LayoutMode,
     },
     Resize {
         generation: u64,
@@ -367,6 +384,7 @@ enum WorkerEvent {
         tiles: HashMap<NodeId, TileInfo>,
         stats: SceneStats,
         new_root: bool,
+        mode: LayoutMode,
     },
     Resized {
         generation: u64,
@@ -417,6 +435,7 @@ impl SceneWorker {
                 root: s.root.clone(),
                 real_root: s.real_root.clone(),
                 total_files: s.total_files(),
+                leaf_files: s.leaf_files(),
                 total_bytes: s.total_bytes(),
                 skipped: s.skipped,
                 errors: s.errors.clone(),
@@ -426,6 +445,24 @@ impl SceneWorker {
             let emit_idle = |generation: u64, evt_tx: &mpsc::Sender<WorkerEvent>| {
                 let _ = evt_tx.send(WorkerEvent::Idle { generation });
                 wake();
+            };
+
+            let build_frame = |s: &scene::SceneTree, bounds, size, mode, generation, new_root| {
+                let px = render::logical_pixel_size(bounds, size);
+                let layout =
+                    scene::LayoutTree::build(s, bounds, px, mode, &worker_token, generation)?;
+                let patch = layout.raster_full(size, &worker_token, generation)?;
+                let tiles = layout.collect_visible_tiles(s);
+                let event = WorkerEvent::FullFrame {
+                    generation,
+                    bounds,
+                    patch,
+                    tiles,
+                    stats: make_stats(s),
+                    new_root,
+                    mode,
+                };
+                Some((layout, event))
             };
 
             let emit_dirty = |s: &scene::SceneTree,
@@ -471,6 +508,7 @@ impl SceneWorker {
                         bounds,
                         physical_size: phys,
                         reconcile,
+                        mode,
                     } => {
                         if worker_token.load(Ordering::Relaxed) != generation {
                             continue;
@@ -491,29 +529,14 @@ impl SceneWorker {
                         }
 
                         let tree = scene::SceneTree::from_scan(scan);
-                        let px = render::logical_pixel_size(bounds, physical_size);
-                        let Some(layout) =
-                            scene::LayoutTree::build(&tree, bounds, px, &worker_token, generation)
+                        let Some((layout, event)) =
+                            build_frame(&tree, bounds, physical_size, mode, generation, true)
                         else {
                             continue;
                         };
-                        let Some(patch) =
-                            layout.raster_full(physical_size, &worker_token, generation)
-                        else {
-                            continue;
-                        };
-                        let tiles = layout.collect_visible_tiles(&tree);
-                        let stats = make_stats(&tree);
                         scene_tree = Some(tree);
                         layout_tree = Some(layout);
-                        let _ = evt_tx.send(WorkerEvent::FullFrame {
-                            generation,
-                            bounds,
-                            patch,
-                            tiles,
-                            stats,
-                            new_root: true,
-                        });
+                        let _ = evt_tx.send(event);
                         wake();
                     }
                     WorkerCmd::StartStream {
@@ -540,6 +563,7 @@ impl SceneWorker {
                         bounds,
                         physical_size: phys,
                         finished,
+                        mode,
                     } => {
                         if worker_token.load(Ordering::Relaxed) != generation {
                             continue;
@@ -560,28 +584,13 @@ impl SceneWorker {
                             } else {
                                 render::stream_preview_size(phys)
                             };
-                            let px = render::logical_pixel_size(bounds, physical_size);
-                            let Some(layout) =
-                                scene::LayoutTree::build(s, bounds, px, &worker_token, generation)
+                            let Some((layout, event)) =
+                                build_frame(s, bounds, physical_size, mode, generation, false)
                             else {
                                 continue;
                             };
-                            let Some(patch) =
-                                layout.raster_full(physical_size, &worker_token, generation)
-                            else {
-                                continue;
-                            };
-                            let tiles = layout.collect_visible_tiles(s);
-                            let stats = make_stats(s);
                             layout_tree = Some(layout);
-                            let _ = evt_tx.send(WorkerEvent::FullFrame {
-                                generation,
-                                bounds,
-                                patch,
-                                tiles,
-                                stats,
-                                new_root: false,
-                            });
+                            let _ = evt_tx.send(event);
                             if finished {
                                 let _ = evt_tx.send(WorkerEvent::StreamFinished {
                                     generation,
@@ -679,6 +688,27 @@ impl SceneWorker {
                             });
                             wake();
                         }
+                    }
+                    WorkerCmd::SetLayoutMode { generation, mode } => {
+                        if worker_token.load(Ordering::Relaxed) != generation {
+                            continue;
+                        }
+                        let (Some(s), Some(l)) = (scene_tree.as_ref(), layout_tree.as_ref()) else {
+                            emit_idle(generation, &evt_tx);
+                            continue;
+                        };
+                        if l.mode == mode {
+                            emit_idle(generation, &evt_tx);
+                            continue;
+                        }
+                        let Some((layout, event)) =
+                            build_frame(s, l.bounds, physical_size, mode, generation, false)
+                        else {
+                            continue;
+                        };
+                        layout_tree = Some(layout);
+                        let _ = evt_tx.send(event);
+                        wake();
                     }
                     WorkerCmd::Resize {
                         generation,
@@ -859,6 +889,7 @@ impl Drop for SceneWorker {
 
 struct UiScene {
     generation: u64,
+    mode: LayoutMode,
     bounds: treemap::Rect,
     physical_size: [usize; 2],
     texture: egui::TextureHandle,
@@ -910,6 +941,7 @@ struct App {
     worker: Option<SceneWorker>,
     worker_busy: bool,
     ui_scene: Option<UiScene>,
+    layout_mode: LayoutMode,
     pending_resize: Option<([usize; 2], Instant)>,
     watcher: Option<watcher::FsWatcher>,
     watch_rx: Option<mpsc::Receiver<watcher::WatchEvent>>,
@@ -937,6 +969,7 @@ impl Default for App {
             worker: None,
             worker_busy: false,
             ui_scene: None,
+            layout_mode: LayoutMode::default(),
             pending_resize: None,
             watcher: None,
             watch_rx: None,
@@ -1085,6 +1118,7 @@ impl App {
             self.selected = None;
             self.pending_resize = None;
         }
+        let mode = self.layout_mode;
         let worker = self.ensure_worker(ctx);
         let generation = if same_root {
             worker.current_generation()
@@ -1097,8 +1131,27 @@ impl App {
             bounds,
             physical_size,
             reconcile: same_root,
+            mode,
         });
         self.worker_busy = true;
+    }
+
+    fn set_layout_mode(&mut self, mode: LayoutMode) {
+        if self.layout_mode == mode {
+            return;
+        }
+        self.layout_mode = mode;
+        if let Some(worker) = &self.worker
+            && worker
+                .tx
+                .send(WorkerCmd::SetLayoutMode {
+                    generation: worker.current_generation(),
+                    mode,
+                })
+                .is_ok()
+        {
+            self.worker_busy = true;
+        }
     }
 
     fn selected_tile(&self) -> Option<&TileInfo> {
@@ -1377,6 +1430,7 @@ impl App {
                 .ui_scene
                 .as_ref()
                 .map_or_else(|| full_key.bounds(), |u| u.bounds);
+            let mode = self.layout_mode;
             let worker = self.ensure_worker(ctx);
             if let Some((root, real_root, root_identity)) = start_stream_cmd {
                 let generation = worker.bump_generation();
@@ -1396,6 +1450,7 @@ impl App {
                     bounds,
                     physical_size: full_key.physical_size,
                     finished,
+                    mode,
                 });
                 self.worker_busy = true;
             }
@@ -1480,6 +1535,7 @@ impl App {
                         tiles,
                         stats,
                         new_root,
+                        mode,
                     } => {
                         if generation != worker.current_generation() {
                             defer_drop((patch, tiles));
@@ -1496,9 +1552,11 @@ impl App {
                         if new_root {
                             new_watch_root = Some((stats.root.clone(), stats.real_root.clone()));
                         }
+                        self.selected = self.selected.filter(|id| tiles.contains_key(id));
                         self.stats = Some(stats);
                         if let Some(old) = self.ui_scene.replace(UiScene {
                             generation,
+                            mode,
                             bounds,
                             physical_size,
                             texture,
@@ -1838,6 +1896,11 @@ impl App {
 
         let mut reveal = None;
         let mut trash = None;
+        let mut layout_mode = self.layout_mode;
+        let displayed_mode = self
+            .ui_scene
+            .as_ref()
+            .map_or(layout_mode, |scene| scene.mode);
         egui::Panel::top("toolbar")
             .frame(egui::Frame::new().fill(PANEL).inner_margin(16.0))
             .show(ui, |ui| {
@@ -1879,19 +1942,33 @@ impl App {
                     {
                         trash = selected.as_ref().map(|t| t.id);
                     }
+                    ui.separator();
+                    ui.selectable_value(&mut layout_mode, LayoutMode::Size, "按大小");
+                    ui.selectable_value(&mut layout_mode, LayoutMode::FileCount, "按文件数")
+                        .on_hover_text("显示没有子文件夹的文件夹，面积按其中的文件数量计算。");
                     if let Some(stats) = &self.stats {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(bytes(stats.total_bytes))
-                                    .strong()
-                                    .color(ACCENT),
-                            )
-                            .on_hover_text("文件逻辑大小");
-                            ui.label(format!("{} 个文件", stats.total_files));
+                            let count = format!("{} 个文件", stats.displayed_files(displayed_mode));
+                            match displayed_mode {
+                                LayoutMode::Size => {
+                                    ui.label(
+                                        RichText::new(bytes(stats.total_bytes))
+                                            .strong()
+                                            .color(ACCENT),
+                                    )
+                                    .on_hover_text("文件逻辑大小");
+                                    ui.label(count);
+                                }
+                                LayoutMode::FileCount => {
+                                    ui.label(RichText::new(count).strong().color(ACCENT))
+                                        .on_hover_text("图中所有文件夹的文件总数");
+                                }
+                            }
                         });
                     }
                 });
             });
+        self.set_layout_mode(layout_mode);
 
         if self.stats.is_none() && self.pending_scan_result.is_none() && self.job.is_none() {
             self.status_bar(ui);
@@ -1926,11 +2003,19 @@ impl App {
                 }
                 self.handle_resize(key, &ctx);
 
-                if self.job.is_none() && self.stats.as_ref().is_some_and(|s| s.total_files == 0) {
+                if self.job.is_none()
+                    && self
+                        .stats
+                        .as_ref()
+                        .is_some_and(|s| s.displayed_files(displayed_mode) == 0)
+                {
                     ui.painter_at(canvas).text(
                         canvas.center(),
                         egui::Align2::CENTER_CENTER,
-                        "没有可显示的文件",
+                        match displayed_mode {
+                            LayoutMode::Size => "没有可显示的文件",
+                            LayoutMode::FileCount => "没有包含文件的叶子文件夹",
+                        },
                         FontId::proportional(16.0),
                         MUTED,
                     );
@@ -1983,7 +2068,7 @@ impl App {
                         if response.clicked() {
                             self.selected = Some(id);
                         }
-                        show_tile_tooltip(&response, tile);
+                        show_tile_tooltip(&response, tile, scene.mode);
                     }
                 } else if self.job.is_none() {
                     painter.text(
@@ -2183,6 +2268,47 @@ mod tests {
     fn folder_size_uses_folder_label() {
         assert_eq!(tooltip_size(42, true), "文件夹 42 B");
         assert_eq!(tooltip_size(42, false), "42 B");
+    }
+
+    #[test]
+    fn switches_between_size_and_file_count_without_rescanning() {
+        let ctx = egui::Context::default();
+        configure(&ctx);
+        let mut app = App::default();
+        app.access = permission::Access::Granted;
+        app.pending_scan_result = Some(snapshot());
+        let folder_ratio = |scene: &UiScene| {
+            let area = |path| {
+                let tile = scene
+                    .tiles
+                    .values()
+                    .find(|tile| tile.path == Path::new(path))
+                    .unwrap();
+                assert!(tile.is_folder);
+                tile.rect.w * tile.rect.h
+            };
+            area("/disk/a") / area("/disk/b")
+        };
+
+        settle(&mut app, &ctx);
+        let initial = app.ui_scene.as_ref().unwrap();
+        let generation = initial.generation;
+        assert_eq!(initial.mode, LayoutMode::Size);
+        assert!((folder_ratio(initial) - 1.0).abs() < 1e-5);
+
+        app.set_layout_mode(LayoutMode::FileCount);
+        settle(&mut app, &ctx);
+        let counted = app.ui_scene.as_ref().unwrap();
+        assert_eq!(counted.mode, LayoutMode::FileCount);
+        assert_eq!(counted.generation, generation);
+        assert!((folder_ratio(counted) - 2.0).abs() < 1e-5);
+
+        app.set_layout_mode(LayoutMode::Size);
+        settle(&mut app, &ctx);
+        let restored = app.ui_scene.as_ref().unwrap();
+        assert_eq!(restored.mode, LayoutMode::Size);
+        assert_eq!(restored.generation, generation);
+        assert!((folder_ratio(restored) - 1.0).abs() < 1e-5);
     }
 
     #[test]
