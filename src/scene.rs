@@ -1573,15 +1573,26 @@ impl LayoutTree {
     }
 
     /// Rasterize the entire current layout into one full-canvas `RasterPatch`.
+    #[cfg(test)]
     pub fn raster_full(
         &self,
         physical_size: [usize; 2],
         token: &AtomicU64,
         generation: u64,
     ) -> Option<RasterPatch> {
+        self.raster_full_for_backend(physical_size, token, generation, false)
+    }
+
+    pub fn raster_full_for_backend(
+        &self,
+        physical_size: [usize; 2],
+        token: &AtomicU64,
+        generation: u64,
+        use_metal: bool,
+    ) -> Option<RasterPatch> {
         let size = render::capped_size(physical_size);
         let (entries, platforms) = self.collect_region(self.bounds);
-        render::raster_region(
+        render::raster_region_for_backend(
             &entries,
             &platforms,
             self.bounds,
@@ -1589,16 +1600,29 @@ impl LayoutTree {
             [0, 0, size[0], size[1]],
             token,
             generation,
+            use_metal,
         )
     }
 
     /// Rasterize ONLY the dirty world rectangles into regional `RasterPatch`es.
+    #[cfg(test)]
     pub fn raster_dirty(
         &self,
         dirty_rects: &[Rect],
         physical_size: [usize; 2],
         token: &AtomicU64,
         generation: u64,
+    ) -> Option<Vec<RasterPatch>> {
+        self.raster_dirty_for_backend(dirty_rects, physical_size, token, generation, false)
+    }
+
+    pub fn raster_dirty_for_backend(
+        &self,
+        dirty_rects: &[Rect],
+        physical_size: [usize; 2],
+        token: &AtomicU64,
+        generation: u64,
+        use_metal: bool,
     ) -> Option<Vec<RasterPatch>> {
         let size = render::capped_size(physical_size);
         let mut patches = Vec::with_capacity(dirty_rects.len());
@@ -1615,7 +1639,7 @@ impl LayoutTree {
                 h: (pixel_rect[3] - pixel_rect[1]) as f32 * self.bounds.h / size[1] as f32,
             };
             let (entries, platforms) = self.collect_region(world_rect);
-            let patch = render::raster_region(
+            let patch = render::raster_region_for_backend(
                 &entries,
                 &platforms,
                 self.bounds,
@@ -1623,6 +1647,7 @@ impl LayoutTree {
                 pixel_rect,
                 token,
                 generation,
+                use_metal,
             )?;
             patches.push(patch);
         }
@@ -1959,7 +1984,7 @@ mod tests {
         let shaded = layout.raster_full(size, &token, 1).unwrap();
         let flat = render::raster_region(&entries, &[], bounds, size, [0, 0, 500, 300], &token, 1)
             .unwrap();
-        assert_ne!(shaded.image.pixels, flat.image.pixels);
+        assert_ne!(shaded.cpu_image().pixels, flat.cpu_image().pixels);
         assert_eq!(shaded.owners, flat.owners);
     }
 

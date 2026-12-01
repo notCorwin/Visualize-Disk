@@ -8,6 +8,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_SIDE: usize = 2048;
 const BAND_ROWS: usize = 128;
+pub const HEIGHT_TILE_SIDE: usize = 16;
+// eframe requests wgpu's default 128 MiB limit per storage binding on Metal.
+const MAX_GPU_STORAGE_BYTES: usize = 128 * 1024 * 1024;
 pub const NONE: u32 = u32::MAX;
 pub const BACKGROUND: Color32 = Color32::from_rgb(19, 23, 29);
 
@@ -89,28 +92,20 @@ impl Platform {
     }
 }
 
-/// Elevation field covering just the requested pixel region plus its world-space
-/// lighting halo so regional patches match a full-frame render bit-for-bit.
-struct HeightField {
-    values: Vec<f32>,
-    size: [usize; 2],
-    origin: [f32; 2],
-    step: [f32; 2],
-    inv_step: [f32; 2],
+/// Grid for a pixel region and its world-space lighting halo, aligned with a full frame.
+#[derive(Clone, Copy)]
+pub struct HeightGrid {
+    pub size: [usize; 2],
+    pub origin: [f32; 2],
+    pub step: [f32; 2],
+    pub inv_step: [f32; 2],
     max_g: [f32; 2],
-    offset: [usize; 2],
-    full_size: [usize; 2],
+    pub offset: [usize; 2],
+    pub full_size: [usize; 2],
 }
 
-impl HeightField {
-    fn build_region(
-        platforms: &[Platform],
-        view: Rect,
-        full_pixel_size: [usize; 2],
-        region: [usize; 4],
-        token: &AtomicU64,
-        generation: u64,
-    ) -> Option<Self> {
+impl HeightGrid {
+    fn region(view: Rect, full_pixel_size: [usize; 2], region: [usize; 4]) -> Self {
         let step = [
             view.w / full_pixel_size[0] as f32,
             view.h / full_pixel_size[1] as f32,
@@ -146,6 +141,58 @@ impl HeightField {
             end[0].saturating_sub(offset[0]).max(1),
             end[1].saturating_sub(offset[1]).max(1),
         ];
+        Self {
+            size,
+            origin,
+            step,
+            inv_step,
+            max_g: [(full_size[0] - 1) as f32, (full_size[1] - 1) as f32],
+            offset,
+            full_size,
+        }
+    }
+
+    fn platform_region(self, rect: Rect) -> Option<[usize; 4]> {
+        let min = [rect.x, rect.y];
+        let max = [rect.x + rect.w, rect.y + rect.h];
+        let grid_coord = |world: f32, axis: usize| {
+            (((world - self.origin[axis]) / self.step[axis] - 0.5)
+                .ceil()
+                .max(0.0) as usize)
+                .min(self.full_size[axis])
+                .saturating_sub(self.offset[axis])
+                .min(self.size[axis])
+        };
+        let [x0, x1, y0, y1] = [
+            grid_coord(min[0], 0),
+            grid_coord(max[0], 0),
+            grid_coord(min[1], 1),
+            grid_coord(max[1], 1),
+        ];
+        (x0 < x1 && y0 < y1).then_some([x0, x1, y0, y1])
+    }
+}
+
+struct HeightField {
+    values: Vec<f32>,
+    grid: HeightGrid,
+}
+
+impl HeightField {
+    fn build(
+        platforms: &[Platform],
+        grid: HeightGrid,
+        token: &AtomicU64,
+        generation: u64,
+    ) -> Option<Self> {
+        let HeightGrid {
+            size,
+            offset,
+            origin,
+            step,
+            inv_step,
+            ..
+        } = grid;
         let mut values = vec![0.0f32; size[0] * size[1]];
         let band_count = size[1].div_ceil(BAND_ROWS);
         let mut bands: Vec<Vec<(Platform, [usize; 4])>> =
@@ -154,28 +201,9 @@ impl HeightField {
             if index % 1024 == 0 && cancelled(token, generation) {
                 return None;
             }
-            let r = platform.bounds;
-            let p_low = [r.x, r.y];
-            let p_high = [r.x + r.w, r.y + r.h];
-            let start_g = std::array::from_fn::<_, 2, _>(|axis| {
-                (((p_low[axis] - origin[axis]) / step[axis] - 0.5)
-                    .ceil()
-                    .max(0.0) as usize)
-                    .min(full_size[axis])
-            });
-            let end_g = std::array::from_fn::<_, 2, _>(|axis| {
-                (((p_high[axis] - origin[axis]) / step[axis] - 0.5)
-                    .ceil()
-                    .max(0.0) as usize)
-                    .min(full_size[axis])
-            });
-            let x0 = start_g[0].max(offset[0]).saturating_sub(offset[0]);
-            let x1 = end_g[0].min(offset[0] + size[0]).saturating_sub(offset[0]);
-            let y0 = start_g[1].max(offset[1]).saturating_sub(offset[1]);
-            let y1 = end_g[1].min(offset[1] + size[1]).saturating_sub(offset[1]);
-            if x0 >= x1 || y0 >= y1 {
+            let Some([x0, x1, y0, y1]) = grid.platform_region(platform.bounds) else {
                 continue;
-            }
+            };
             for band in y0 / BAND_ROWS..=(y1 - 1) / BAND_ROWS {
                 bands[band].push((
                     platform,
@@ -256,34 +284,26 @@ impl HeightField {
                 .enumerate()
                 .for_each(fill_band);
         }
-        (!cancelled(token, generation)).then_some(Self {
-            values,
-            size,
-            origin,
-            step,
-            inv_step,
-            max_g: [(full_size[0] - 1) as f32, (full_size[1] - 1) as f32],
-            offset,
-            full_size,
-        })
+        (!cancelled(token, generation)).then_some(Self { values, grid })
     }
 
     #[inline(always)]
     fn sample(&self, x: f32, y: f32) -> f32 {
-        let ux = ((x - self.origin[0]) * self.inv_step[0] - 0.5).clamp(0.0, self.max_g[0]);
-        let uy = ((y - self.origin[1]) * self.inv_step[1] - 0.5).clamp(0.0, self.max_g[1]);
+        let grid = &self.grid;
+        let ux = ((x - grid.origin[0]) * grid.inv_step[0] - 0.5).clamp(0.0, grid.max_g[0]);
+        let uy = ((y - grid.origin[1]) * grid.inv_step[1] - 0.5).clamp(0.0, grid.max_g[1]);
         let gx0 = ux as usize;
         let gy0 = uy as usize;
-        let gx1 = (gx0 + 1).min(self.full_size[0] - 1);
-        let gy1 = (gy0 + 1).min(self.full_size[1] - 1);
+        let gx1 = (gx0 + 1).min(grid.full_size[0] - 1);
+        let gy1 = (gy0 + 1).min(grid.full_size[1] - 1);
         let u = ux - gx0 as f32;
         let v = uy - gy0 as f32;
-        let max_lx = self.size[0] - 1;
-        let max_ly = self.size[1] - 1;
-        let lx0 = gx0.saturating_sub(self.offset[0]).min(max_lx);
-        let lx1 = gx1.saturating_sub(self.offset[0]).min(max_lx);
-        let ly0 = gy0.saturating_sub(self.offset[1]).min(max_ly) * self.size[0];
-        let ly1 = gy1.saturating_sub(self.offset[1]).min(max_ly) * self.size[0];
+        let max_lx = grid.size[0] - 1;
+        let max_ly = grid.size[1] - 1;
+        let lx0 = gx0.saturating_sub(grid.offset[0]).min(max_lx);
+        let lx1 = gx1.saturating_sub(grid.offset[0]).min(max_lx);
+        let ly0 = gy0.saturating_sub(grid.offset[1]).min(max_ly) * grid.size[0];
+        let ly1 = gy1.saturating_sub(grid.offset[1]).min(max_ly) * grid.size[0];
         let vals = &self.values;
         let a = vals[ly0 + lx0] * (1.0 - u) + vals[ly0 + lx1] * u;
         let b = vals[ly1 + lx0] * (1.0 - u) + vals[ly1 + lx1] * u;
@@ -347,11 +367,155 @@ pub struct RenderEntry {
 }
 
 #[derive(Clone)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub struct HeightGeometry {
+    /// World-space left, top, right and bottom for each platform.
+    pub platforms: Vec<[f32; 4]>,
+    /// Prefix sums over the row-major height tiles, with a final end offset.
+    pub tile_offsets: Vec<u32>,
+    /// Each tile's platform indices, in original paint order.
+    pub platform_indices: Vec<u32>,
+}
+
+impl HeightGeometry {
+    fn build(
+        grid: HeightGrid,
+        platforms: &[Platform],
+        token: &AtomicU64,
+        generation: u64,
+    ) -> Option<Self> {
+        let mut regions = Vec::with_capacity(platforms.len());
+        let mut bounds = Vec::with_capacity(platforms.len());
+        for (index, platform) in platforms.iter().enumerate() {
+            if index % 1024 == 0 && cancelled(token, generation) {
+                return None;
+            }
+            let rect = platform.bounds;
+            let Some(region) = grid.platform_region(rect) else {
+                continue;
+            };
+            regions.push(region);
+            bounds.push([rect.x, rect.y, rect.x + rect.w, rect.y + rect.h]);
+        }
+        let (tile_offsets, platform_indices) =
+            tile_bins(grid.size, regions.iter().copied(), token, generation)?;
+        Some(Self {
+            platforms: bounds,
+            tile_offsets,
+            platform_indices,
+        })
+    }
+}
+
+#[derive(Clone)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub struct BaseGeometry {
+    /// Each primitive records its patch-local pixel bounds, packed color and shape data.
+    /// The shape stores either a platform's top rectangle and rise or a file's shade.
+    pub primitives: Vec<[[u32; 4]; 3]>,
+    pub tile_offsets: Vec<u32>,
+    pub primitive_indices: Vec<u32>,
+}
+
+fn tile_bins(
+    size: [usize; 2],
+    regions: impl Iterator<Item = [usize; 4]> + Clone,
+    token: &AtomicU64,
+    generation: u64,
+) -> Option<(Vec<u32>, Vec<u32>)> {
+    let [tiles_w, tiles_h] = size.map(|side| side.div_ceil(HEIGHT_TILE_SIDE));
+    let max_entries = MAX_GPU_STORAGE_BYTES / std::mem::size_of::<u32>();
+    let offset_count = tiles_w.checked_mul(tiles_h)?.checked_add(1)?;
+    if offset_count > max_entries {
+        return None;
+    }
+    let mut tile_offsets = vec![0u32; offset_count];
+    let tile_regions = regions.map(|[x0, x1, y0, y1]| {
+        [
+            x0 / HEIGHT_TILE_SIDE,
+            x1.div_ceil(HEIGHT_TILE_SIDE),
+            y0 / HEIGHT_TILE_SIDE,
+            y1.div_ceil(HEIGHT_TILE_SIDE),
+        ]
+    });
+    let mut reference_count = 0;
+    for (index, [x0, x1, y0, y1]) in tile_regions.clone().enumerate() {
+        if index % 1024 == 0 && cancelled(token, generation) {
+            return None;
+        }
+        reference_count += (x1 - x0) * (y1 - y0);
+        if reference_count > max_entries {
+            return None;
+        }
+        for y in y0..y1 {
+            let row = y * tiles_w;
+            for count in &mut tile_offsets[row + x0 + 1..row + x1 + 1] {
+                *count += 1;
+            }
+        }
+    }
+    for tile in 1..tile_offsets.len() {
+        tile_offsets[tile] += tile_offsets[tile - 1];
+    }
+    let mut cursors = tile_offsets[..tile_offsets.len() - 1].to_vec();
+    let mut indices = vec![0u32; reference_count];
+    for (index, [x0, x1, y0, y1]) in tile_regions.enumerate() {
+        if index % 1024 == 0 && cancelled(token, generation) {
+            return None;
+        }
+        for y in y0..y1 {
+            let row = y * tiles_w;
+            for cursor in &mut cursors[row + x0..row + x1] {
+                indices[*cursor as usize] = index as u32;
+                *cursor += 1;
+            }
+        }
+    }
+    Some((tile_offsets, indices))
+}
+
+#[derive(Clone)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub struct MetalRaster {
+    pub grid: HeightGrid,
+    pub geometry: HeightGeometry,
+    pub base: BaseGeometry,
+    /// One byte per patch pixel. Nonzero pixels receive lighting.
+    pub mask: Vec<u8>,
+    pub world_origin: [f32; 2],
+    pub world_pixel_step: [f32; 2],
+}
+
+#[derive(Clone)]
+pub enum RasterPixels {
+    Cpu(ColorImage),
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Metal(Box<MetalRaster>),
+}
+
+#[derive(Clone)]
 pub struct RasterPatch {
     pub origin: [usize; 2],
     pub size: [usize; 2],
-    pub image: ColorImage,
+    pub pixels: RasterPixels,
     pub owners: Vec<u32>,
+}
+
+impl RasterPatch {
+    pub fn into_cpu_image(self) -> ColorImage {
+        match self.pixels {
+            RasterPixels::Cpu(image) => image,
+            RasterPixels::Metal(_) => unreachable!("a CPU renderer requests CPU pixels"),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn cpu_image(&self) -> &ColorImage {
+        match &self.pixels {
+            RasterPixels::Cpu(image) => image,
+            RasterPixels::Metal(_) => unreachable!("the fixture requests CPU pixels"),
+        }
+    }
 }
 
 /// Constant-time pixel ownership grid maintained incrementally via patches.
@@ -362,11 +526,20 @@ pub struct OwnerGrid {
 }
 
 impl OwnerGrid {
+    #[cfg(test)]
     pub fn from_patch(bounds: Rect, patch: &RasterPatch) -> Self {
         Self {
             bounds,
             size: patch.size,
             owners: patch.owners.clone(),
+        }
+    }
+
+    pub fn take_from_patch(bounds: Rect, patch: &mut RasterPatch) -> Self {
+        Self {
+            bounds,
+            size: patch.size,
+            owners: std::mem::take(&mut patch.owners),
         }
     }
 
@@ -495,6 +668,7 @@ pub fn world_to_pixel_rect(
 /// Rasterize a pixel sub-region `[x0, y0, x1, y1]` (or the entire canvas when
 /// `region == [0, 0, full_size[0], full_size[1]]`). Callers need only supply
 /// entries and platforms intersecting the region (expanded by `LIGHT_REACH`).
+#[cfg(test)]
 pub fn raster_region(
     entries: &[RenderEntry],
     platforms: &[Platform],
@@ -503,6 +677,22 @@ pub fn raster_region(
     region: [usize; 4],
     token: &AtomicU64,
     generation: u64,
+) -> Option<RasterPatch> {
+    raster_region_for_backend(
+        entries, platforms, view, full_size, region, token, generation, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn raster_region_for_backend(
+    entries: &[RenderEntry],
+    platforms: &[Platform],
+    view: Rect,
+    full_size: [usize; 2],
+    region: [usize; 4],
+    token: &AtomicU64,
+    generation: u64,
+    use_metal: bool,
 ) -> Option<RasterPatch> {
     if !valid(view) || cancelled(token, generation) {
         return None;
@@ -519,10 +709,60 @@ pub fn raster_region(
     }
     let patch_w = rx1 - rx0;
     let patch_h = ry1 - ry0;
+    let primitive_limit = MAX_GPU_STORAGE_BYTES / std::mem::size_of::<[[u32; 4]; 3]>();
+    let use_metal = use_metal && entries.len().saturating_add(platforms.len()) <= primitive_limit;
     let sx = full_w as f32 / view.w;
     let sy = full_h as f32 / view.h;
     let band_count = patch_h.div_ceil(BAND_ROWS);
     let mut bands: Vec<Vec<Draw>> = (0..band_count).map(|_| Vec::new()).collect();
+    let mut primitives = Vec::new();
+    let to_local_x =
+        |world: f32| (((world - view.x) * sx - 0.5).ceil().max(rx0 as f32) as usize).min(rx1) - rx0;
+    let to_local_y =
+        |world: f32| (((world - view.y) * sy - 0.5).ceil().max(ry0 as f32) as usize).min(ry1) - ry0;
+
+    let mut platform_bands: Vec<Vec<(Platform, [usize; 4])>> =
+        (0..band_count).map(|_| Vec::new()).collect();
+    for (index, &platform) in platforms.iter().enumerate() {
+        if index % 1024 == 0 && cancelled(token, generation) {
+            return None;
+        }
+        let r = platform.bounds;
+        let lx0 = to_local_x(r.x);
+        let lx1 = to_local_x(r.x + r.w);
+        let ly0 = to_local_y(r.y);
+        let ly1 = to_local_y(r.y + r.h);
+        if lx0 >= lx1 || ly0 >= ly1 {
+            continue;
+        }
+        if use_metal {
+            let top = platform.top;
+            let top_x0 = to_local_x(top.x).clamp(lx0, lx1);
+            let top_x1 = to_local_x(top.x + top.w).clamp(top_x0, lx1);
+            primitives.push([
+                [lx0, ly0, lx1, ly1].map(|coordinate| coordinate as u32),
+                [
+                    u32::from_le_bytes(platform.color.to_array()),
+                    platform.rise.to_bits(),
+                    top_x0 as u32,
+                    top_x1 as u32,
+                ],
+                [top.x, top.y, top.w, top.h].map(f32::to_bits),
+            ]);
+            continue;
+        }
+        for band in ly0 / BAND_ROWS..=(ly1 - 1) / BAND_ROWS {
+            platform_bands[band].push((
+                platform,
+                [
+                    lx0,
+                    lx1,
+                    ly0.max(band * BAND_ROWS),
+                    ly1.min((band + 1) * BAND_ROWS),
+                ],
+            ));
+        }
+    }
 
     for (index, entry) in entries.iter().enumerate() {
         if index % 4096 == 0 && cancelled(token, generation) {
@@ -532,17 +772,13 @@ pub fn raster_region(
         if !valid(r) {
             continue;
         }
-        let x0 = (((r.x - view.x) * sx - 0.5).ceil().max(rx0 as f32) as usize).min(rx1);
-        let x1 = ((((r.x + r.w) - view.x) * sx - 0.5).ceil().max(rx0 as f32) as usize).min(rx1);
-        let y0 = (((r.y - view.y) * sy - 0.5).ceil().max(ry0 as f32) as usize).min(ry1);
-        let y1 = ((((r.y + r.h) - view.y) * sy - 0.5).ceil().max(ry0 as f32) as usize).min(ry1);
-        if x1 <= x0 || y1 <= y0 {
+        let lx0 = to_local_x(r.x);
+        let lx1 = to_local_x(r.x + r.w);
+        let ly0 = to_local_y(r.y);
+        let ly1 = to_local_y(r.y + r.h);
+        if lx1 <= lx0 || ly1 <= ly0 {
             continue;
         }
-        let lx0 = x0 - rx0;
-        let lx1 = x1 - rx0;
-        let ly0 = y0 - ry0;
-        let ly1 = y1 - ry0;
         let u0 = (view.x as f64 - r.x as f64 + 0.5 / sx as f64) / r.w as f64;
         let v0 = (view.y as f64 - r.y as f64 + 0.5 / sy as f64) / r.h as f64;
         let base_shade = (FILE_SHADE_LIGHT - FILE_SHADE_X * u0 - FILE_SHADE_Y * v0) as f32;
@@ -550,6 +786,18 @@ pub fn raster_region(
             (-FILE_SHADE_X / (sx as f64 * r.w as f64)) as f32,
             (-FILE_SHADE_Y / (sy as f64 * r.h as f64)) as f32,
         ];
+        if use_metal {
+            primitives.push([
+                [lx0, ly0, lx1, ly1].map(|coordinate| coordinate as u32),
+                [u32::from_le_bytes(entry.color.to_array()), 0, 0, 0],
+                [
+                    base_shade.to_bits(),
+                    shade_step[0].to_bits(),
+                    shade_step[1].to_bits(),
+                    0,
+                ],
+            ]);
+        }
         for band in ly0 / BAND_ROWS..=(ly1 - 1) / BAND_ROWS {
             let band_ly0 = ly0.max(band * BAND_ROWS);
             bands[band].push(Draw {
@@ -568,41 +816,57 @@ pub fn raster_region(
         return None;
     }
 
-    let mut platform_bands: Vec<Vec<(Platform, [usize; 4])>> =
-        (0..band_count).map(|_| Vec::new()).collect();
-    for (index, &platform) in platforms.iter().enumerate() {
-        if index % 1024 == 0 && cancelled(token, generation) {
-            return None;
-        }
-        let r = platform.bounds;
-        let x0 = (((r.x - view.x) * sx - 0.5).ceil().max(rx0 as f32) as usize).min(rx1);
-        let x1 = ((((r.x + r.w) - view.x) * sx - 0.5).ceil().max(rx0 as f32) as usize).min(rx1);
-        let y0 = (((r.y - view.y) * sy - 0.5).ceil().max(ry0 as f32) as usize).min(ry1);
-        let y1 = ((((r.y + r.h) - view.y) * sy - 0.5).ceil().max(ry0 as f32) as usize).min(ry1);
-        if x0 >= x1 || y0 >= y1 {
-            continue;
-        }
-        let lx0 = x0 - rx0;
-        let lx1 = x1 - rx0;
-        let ly0 = y0 - ry0;
-        let ly1 = y1 - ry0;
-        for band in ly0 / BAND_ROWS..=(ly1 - 1) / BAND_ROWS {
-            platform_bands[band].push((
-                platform,
-                [
-                    lx0,
-                    lx1,
-                    ly0.max(band * BAND_ROWS),
-                    ly1.min((band + 1) * BAND_ROWS),
-                ],
-            ));
-        }
-    }
-
-    let mut pixels = vec![BACKGROUND; patch_w * patch_h];
-    let mut owners = vec![NONE; patch_w * patch_h];
+    let grid = (use_metal || !platforms.is_empty())
+        .then(|| HeightGrid::region(view, full_size, [rx0, ry0, rx1, ry1]));
     let inv_sx = 1.0 / sx;
     let inv_sy = 1.0 / sy;
+    let mut lighting = if use_metal {
+        let grid = grid.expect("GPU rasterization has a height grid");
+        let prepare = || {
+            if grid.size[0].saturating_mul(grid.size[1])
+                > MAX_GPU_STORAGE_BYTES / std::mem::size_of::<f32>()
+            {
+                return None;
+            }
+            let regions = primitives.iter().map(|primitive| {
+                let [x0, y0, x1, y1] = primitive[0].map(|coordinate| coordinate as usize);
+                [x0, x1, y0, y1]
+            });
+            let (tile_offsets, primitive_indices) =
+                tile_bins([patch_w, patch_h], regions, token, generation)?;
+            Some(MetalRaster {
+                grid,
+                geometry: HeightGeometry::build(grid, platforms, token, generation)?,
+                base: BaseGeometry {
+                    primitives,
+                    tile_offsets,
+                    primitive_indices,
+                },
+                mask: Vec::new(),
+                world_origin: [view.x, view.y],
+                world_pixel_step: [inv_sx, inv_sy],
+            })
+        };
+        let Some(input) = prepare() else {
+            // Geometry too large for a GPU storage binding uses the CPU image upload.
+            // Cancellation is handled at the start of the retry.
+            drop(bands);
+            drop(platform_bands);
+            return raster_region_for_backend(
+                entries, platforms, view, full_size, region, token, generation, false,
+            );
+        };
+        Some(input)
+    } else {
+        None
+    };
+
+    let mut pixels = if use_metal {
+        Vec::new()
+    } else {
+        vec![BACKGROUND; patch_w * patch_h]
+    };
+    let mut owners = vec![NONE; patch_w * patch_h];
     let paint_band = |(band, (((px, own), draws), plats)): (
         usize,
         (
@@ -699,7 +963,33 @@ pub fn raster_region(
             }
         }
     };
-    if band_count > 1 {
+    if use_metal {
+        let paint_owners = |(band, (own, draws)): (usize, (&mut [u32], Vec<Draw>))| {
+            for (index, draw) in draws.into_iter().enumerate() {
+                if index % 4096 == 0 && cancelled(token, generation) {
+                    return;
+                }
+                let span = (draw.x1 - draw.x0) as usize;
+                for ly in draw.y0 as usize..draw.y1 as usize {
+                    let start = (ly - band * BAND_ROWS) * patch_w + draw.x0 as usize;
+                    own[start..start + span].fill(draw.id);
+                }
+            }
+        };
+        if band_count > 1 {
+            owners
+                .par_chunks_mut(patch_w * BAND_ROWS)
+                .zip(bands.into_par_iter())
+                .enumerate()
+                .for_each(paint_owners);
+        } else {
+            owners
+                .chunks_mut(patch_w * BAND_ROWS)
+                .zip(bands)
+                .enumerate()
+                .for_each(paint_owners);
+        }
+    } else if band_count > 1 {
         pixels
             .par_chunks_mut(patch_w * BAND_ROWS)
             .zip(owners.par_chunks_mut(patch_w * BAND_ROWS))
@@ -720,24 +1010,20 @@ pub fn raster_region(
         return None;
     }
 
-    if !platforms.is_empty() {
-        let field = HeightField::build_region(
-            platforms,
-            view,
-            full_size,
-            [rx0, ry0, rx1, ry1],
-            token,
-            generation,
-        )?;
+    if let Some(grid) = grid {
         // Mark only pixels within lighting reach of a platform's 4 bevel edges.
         // Strictly inside every platform interior (or outside all platforms), all
         // 8 HeightField samples share the exact same constant height, so normal
         // and contact_occlusion are identically zero and `illuminate` is a no-op.
-        let mut lit_mask = vec![0u8; patch_w * patch_h];
-        let pad_neg_x = 0.70 + field.step[0];
-        let pad_pos_x = 3.65 + field.step[0];
-        let pad_neg_y = 0.70 + field.step[1];
-        let pad_pos_y = 3.65 + field.step[1];
+        let mut lit_mask = if platforms.is_empty() {
+            Vec::new()
+        } else {
+            vec![0u8; patch_w * patch_h]
+        };
+        let pad_neg_x = 0.70 + grid.step[0];
+        let pad_pos_x = 3.65 + grid.step[0];
+        let pad_neg_y = 0.70 + grid.step[1];
+        let pad_pos_y = 3.65 + grid.step[1];
         let to_px_lo = |world: f32, v0: f32, scale: f32, r0: usize, r1: usize| -> usize {
             (((world - v0) * scale - 0.5).floor().max(r0 as f32) as usize)
                 .min(r1)
@@ -781,32 +1067,37 @@ pub fn raster_region(
                 }
             }
         }
-        let light_row = |(ly, row): (usize, &mut [Color32])| {
-            if cancelled(token, generation) {
-                return;
-            }
-            let world_y = view.y + ((ry0 + ly) as f32 + 0.5) * inv_sy;
-            let row_base = ly * patch_w;
-            let mask_row = &lit_mask[row_base..row_base + patch_w];
-            let own_row = &owners[row_base..row_base + patch_w];
-            for (lx, pixel) in row.iter_mut().enumerate() {
-                if mask_row[lx] == 0 {
-                    continue;
-                }
-                if *pixel == BACKGROUND && own_row[lx] == NONE {
-                    continue;
-                }
-                let world_x = view.x + ((rx0 + lx) as f32 + 0.5) * inv_sx;
-                *pixel = illuminate(*pixel, &field, world_x, world_y);
-            }
-        };
-        if patch_h >= BAND_ROWS {
-            pixels
-                .par_chunks_mut(patch_w)
-                .enumerate()
-                .for_each(light_row);
+        if let Some(lighting) = &mut lighting {
+            lighting.mask = lit_mask;
         } else {
-            pixels.chunks_mut(patch_w).enumerate().for_each(light_row);
+            let field = HeightField::build(platforms, grid, token, generation)?;
+            let light_row = |(ly, row): (usize, &mut [Color32])| {
+                if cancelled(token, generation) {
+                    return;
+                }
+                let world_y = view.y + ((ry0 + ly) as f32 + 0.5) * inv_sy;
+                let row_base = ly * patch_w;
+                let mask_row = &lit_mask[row_base..row_base + patch_w];
+                let own_row = &owners[row_base..row_base + patch_w];
+                for (lx, pixel) in row.iter_mut().enumerate() {
+                    if mask_row[lx] == 0 {
+                        continue;
+                    }
+                    if *pixel == BACKGROUND && own_row[lx] == NONE {
+                        continue;
+                    }
+                    let world_x = view.x + ((rx0 + lx) as f32 + 0.5) * inv_sx;
+                    *pixel = illuminate(*pixel, &field, world_x, world_y);
+                }
+            };
+            if patch_h >= BAND_ROWS {
+                pixels
+                    .par_chunks_mut(patch_w)
+                    .enumerate()
+                    .for_each(light_row);
+            } else {
+                pixels.chunks_mut(patch_w).enumerate().for_each(light_row);
+            }
         }
     }
     if cancelled(token, generation) {
@@ -816,7 +1107,10 @@ pub fn raster_region(
     Some(RasterPatch {
         origin: [rx0, ry0],
         size: [patch_w, patch_h],
-        image: ColorImage::new([patch_w, patch_h], pixels),
+        pixels: match lighting {
+            Some(input) => RasterPixels::Metal(Box::new(input)),
+            None => RasterPixels::Cpu(ColorImage::new([patch_w, patch_h], pixels)),
+        },
         owners,
     })
 }
@@ -888,8 +1182,8 @@ mod tests {
                 let fx = region[0] + x;
                 let fy = region[1] + y;
                 assert_eq!(
-                    patch.image.pixels[y * patch.size[0] + x],
-                    full.image.pixels[fy * size[0] + fx],
+                    patch.cpu_image().pixels[y * patch.size[0] + x],
+                    full.cpu_image().pixels[fy * size[0] + fx],
                     "pixel mismatch at ({fx}, {fy})"
                 );
                 assert_eq!(
@@ -987,15 +1281,8 @@ mod tests {
             1,
         )
         .unwrap();
-        let field = HeightField::build_region(
-            &platforms,
-            bounds,
-            size,
-            [0, 0, size[0], size[1]],
-            &token,
-            1,
-        )
-        .unwrap();
+        let grid = HeightGrid::region(bounds, size, [0, 0, size[0], size[1]]);
+        let field = HeightField::build(&platforms, grid, &token, 1).unwrap();
         // Re-check every pixel against brute-force illumination: any pixel that
         // skipped `illuminate` via `lit_mask` must have zero light delta!
         let sx = size[0] as f32 / bounds.w;
@@ -1005,7 +1292,7 @@ mod tests {
             for x in 0..size[0] {
                 let idx = y * size[0] + x;
                 let wx = bounds.x + (x as f32 + 0.5) / sx;
-                let px = patch.image.pixels[idx];
+                let px = patch.cpu_image().pixels[idx];
                 if px == BACKGROUND && patch.owners[idx] == NONE {
                     continue;
                 }

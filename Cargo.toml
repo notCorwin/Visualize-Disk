@@ -13,9 +13,15 @@ lto = "thin"
 strip = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+bytemuck = "1"
+eframe = { version = "0.37", default-features = false, features = ["wgpu_no_default_features"] }
 libc = "0.2"
 objc2 = { version = "0.6", default-features = false, features = ["std"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSFileManager", "NSURL", "NSError", "NSString", "NSAppleEventDescriptor", "NSProcessInfo", "NSPathUtilities", "NSData", "NSDate", "objc2-core-services"] }
+wgpu = { version = "30", default-features = false, features = ["metal", "wgsl"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+pollster = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.62"

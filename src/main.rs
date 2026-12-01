@@ -1,6 +1,8 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod file_actions;
+#[cfg(target_os = "macos")]
+mod gpu;
 mod permission;
 mod platform;
 mod render;
@@ -16,7 +18,7 @@ use std::{
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -44,6 +46,38 @@ const PALETTE: [Color32; 12] = {
 
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(180);
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(120);
+
+fn render_trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("VISUALIZE_DISK_RENDER_TIMING").as_deref() == Ok("1"))
+}
+
+struct RenderTimer {
+    stage: &'static str,
+    start: Instant,
+}
+
+impl RenderTimer {
+    fn start(stage: &'static str) -> Option<Self> {
+        render_trace_enabled().then(|| Self {
+            stage,
+            start: Instant::now(),
+        })
+    }
+
+    fn report(stage: &str, start: Instant) {
+        eprintln!(
+            "visualize-disk render {stage} {:.3} ms",
+            start.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+}
+
+impl Drop for RenderTimer {
+    fn drop(&mut self) {
+        Self::report(self.stage, self.start);
+    }
+}
 
 fn bytes(n: u64) -> String {
     let mut value = n as f64;
@@ -418,7 +452,7 @@ struct SceneWorker {
 }
 
 impl SceneWorker {
-    fn spawn(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+    fn spawn(wake: Arc<dyn Fn() + Send + Sync>, use_metal: bool) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
         let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
         let token = Arc::new(AtomicU64::new(1));
@@ -449,9 +483,14 @@ impl SceneWorker {
 
             let build_frame = |s: &scene::SceneTree, bounds, size, mode, generation, new_root| {
                 let px = render::logical_pixel_size(bounds, size);
-                let layout =
-                    scene::LayoutTree::build(s, bounds, px, mode, &worker_token, generation)?;
-                let patch = layout.raster_full(size, &worker_token, generation)?;
+                let layout = {
+                    let _timer = RenderTimer::start("full-layout");
+                    scene::LayoutTree::build(s, bounds, px, mode, &worker_token, generation)?
+                };
+                let patch = {
+                    let _timer = RenderTimer::start("full-raster-preparation");
+                    layout.raster_full_for_backend(size, &worker_token, generation, use_metal)?
+                };
                 let tiles = layout.collect_visible_tiles(s);
                 let event = WorkerEvent::FullFrame {
                     generation,
@@ -482,9 +521,13 @@ impl SceneWorker {
                 let patches = if diff.dirty_rects.is_empty() {
                     Vec::new()
                 } else {
-                    let Some(patches) =
-                        l.raster_dirty(&diff.dirty_rects, phys, &worker_token, generation)
-                    else {
+                    let Some(patches) = l.raster_dirty_for_backend(
+                        &diff.dirty_rects,
+                        phys,
+                        &worker_token,
+                        generation,
+                        use_metal,
+                    ) else {
                         return;
                     };
                     patches
@@ -500,6 +543,18 @@ impl SceneWorker {
             };
 
             while let Ok(cmd) = cmd_rx.recv() {
+                let _timer = match &cmd {
+                    WorkerCmd::LoadScan { .. } => Some("worker-scan-result"),
+                    WorkerCmd::StreamBatch { finished: true, .. } => Some("worker-final-batch"),
+                    WorkerCmd::StreamBatch { .. } => Some("worker-stream-batch"),
+                    WorkerCmd::SetLayoutMode { .. } => Some("worker-mode"),
+                    WorkerCmd::Resize { .. } => Some("worker-resize"),
+                    WorkerCmd::RemoveFile { .. }
+                    | WorkerCmd::RemoveDirectory { .. }
+                    | WorkerCmd::WatchEvents { .. } => Some("worker-dirty"),
+                    WorkerCmd::StartStream { .. } | WorkerCmd::Shutdown => None,
+                }
+                .and_then(RenderTimer::start);
                 match cmd {
                     WorkerCmd::Shutdown => break,
                     WorkerCmd::LoadScan {
@@ -624,9 +679,12 @@ impl SceneWorker {
                                         l.apply_dirty(s, &[0], full_px, &worker_token, generation);
                                     None
                                 };
-                                let Some(patch) =
-                                    l.raster_full(physical_size, &worker_token, generation)
-                                else {
+                                let Some(patch) = l.raster_full_for_backend(
+                                    physical_size,
+                                    &worker_token,
+                                    generation,
+                                    use_metal,
+                                ) else {
                                     continue;
                                 };
                                 let tiles = l.collect_visible_tiles(s);
@@ -659,11 +717,12 @@ impl SceneWorker {
                                 let patches = if diff.dirty_rects.is_empty() {
                                     Vec::new()
                                 } else {
-                                    let Some(patches) = l.raster_dirty(
+                                    let Some(patches) = l.raster_dirty_for_backend(
                                         &diff.dirty_rects,
                                         physical_size,
                                         &worker_token,
                                         generation,
+                                        use_metal,
                                     ) else {
                                         continue;
                                     };
@@ -732,8 +791,12 @@ impl SceneWorker {
                         {
                             continue;
                         }
-                        let Some(patch) = l.raster_full(physical_size, &worker_token, generation)
-                        else {
+                        let Some(patch) = l.raster_full_for_backend(
+                            physical_size,
+                            &worker_token,
+                            generation,
+                            use_metal,
+                        ) else {
                             continue;
                         };
                         let tiles = l.collect_visible_tiles(s);
@@ -887,12 +950,87 @@ impl Drop for SceneWorker {
     }
 }
 
+#[derive(Default)]
+enum MapRenderer {
+    #[default]
+    Cpu,
+    #[cfg(target_os = "macos")]
+    Metal(Box<gpu::Renderer>),
+}
+
+enum MapTexture {
+    Cpu(egui::TextureHandle),
+    #[cfg(target_os = "macos")]
+    Metal(gpu::MapTexture),
+}
+
+impl MapTexture {
+    fn id(&self) -> egui::TextureId {
+        match self {
+            Self::Cpu(texture) => texture.id(),
+            #[cfg(target_os = "macos")]
+            Self::Metal(texture) => texture.id(),
+        }
+    }
+}
+
+impl MapRenderer {
+    fn uses_metal(&self) -> bool {
+        match self {
+            Self::Cpu => false,
+            #[cfg(target_os = "macos")]
+            Self::Metal(_) => true,
+        }
+    }
+
+    fn create(&mut self, ctx: &egui::Context, patch: render::RasterPatch) -> MapTexture {
+        match self {
+            Self::Cpu => MapTexture::Cpu(ctx.load_texture(
+                "disk-map",
+                patch.into_cpu_image(),
+                egui::TextureOptions::NEAREST,
+            )),
+            #[cfg(target_os = "macos")]
+            Self::Metal(renderer) => {
+                let texture = renderer.create_texture(patch.size);
+                renderer.draw(&texture, &patch);
+                MapTexture::Metal(texture)
+            }
+        }
+    }
+
+    fn update(&mut self, texture: &mut MapTexture, patch: render::RasterPatch, resize: bool) {
+        match (self, texture) {
+            (Self::Cpu, MapTexture::Cpu(texture)) => {
+                if resize {
+                    texture.set(patch.into_cpu_image(), egui::TextureOptions::NEAREST);
+                } else {
+                    texture.set_partial(
+                        patch.origin,
+                        patch.into_cpu_image(),
+                        egui::TextureOptions::NEAREST,
+                    );
+                }
+            }
+            #[cfg(target_os = "macos")]
+            (Self::Metal(renderer), MapTexture::Metal(texture)) => {
+                if resize {
+                    renderer.resize_texture(texture, patch.size);
+                }
+                renderer.draw(texture, &patch);
+            }
+            #[cfg(target_os = "macos")]
+            _ => unreachable!("the map renderer is fixed for the lifetime of its texture"),
+        }
+    }
+}
+
 struct UiScene {
     generation: u64,
     mode: LayoutMode,
     bounds: treemap::Rect,
     physical_size: [usize; 2],
-    texture: egui::TextureHandle,
+    texture: MapTexture,
     owners: render::OwnerGrid,
     tiles: HashMap<NodeId, TileInfo>,
 }
@@ -941,6 +1079,8 @@ struct App {
     worker: Option<SceneWorker>,
     worker_busy: bool,
     ui_scene: Option<UiScene>,
+    map_renderer: MapRenderer,
+    trace_stream_started: Option<Instant>,
     layout_mode: LayoutMode,
     pending_resize: Option<([usize; 2], Instant)>,
     watcher: Option<watcher::FsWatcher>,
@@ -969,6 +1109,8 @@ impl Default for App {
             worker: None,
             worker_busy: false,
             ui_scene: None,
+            map_renderer: MapRenderer::default(),
+            trace_stream_started: None,
             layout_mode: LayoutMode::default(),
             pending_resize: None,
             watcher: None,
@@ -991,7 +1133,10 @@ impl App {
     fn ensure_worker(&mut self, ctx: &egui::Context) -> &SceneWorker {
         if self.worker.is_none() {
             let ctx = ctx.clone();
-            self.worker = Some(SceneWorker::spawn(Arc::new(move || ctx.request_repaint())));
+            self.worker = Some(SceneWorker::spawn(
+                Arc::new(move || ctx.request_repaint()),
+                self.map_renderer.uses_metal(),
+            ));
         }
         self.worker.as_ref().unwrap()
     }
@@ -1036,6 +1181,7 @@ impl App {
         let cancel = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(Mutex::new(scan::ScanProgress::default()));
         let streaming = self.stats.is_none() && self.ui_scene.is_none();
+        self.trace_stream_started = (streaming && render_trace_enabled()).then(Instant::now);
         if streaming {
             let (stream_tx, stream_rx) = mpsc::channel();
             let (done_tx, done_rx) = mpsc::channel();
@@ -1531,7 +1677,7 @@ impl App {
                     WorkerEvent::FullFrame {
                         generation,
                         bounds,
-                        patch,
+                        mut patch,
                         tiles,
                         stats,
                         new_root,
@@ -1542,19 +1688,40 @@ impl App {
                             continue;
                         }
                         self.worker_busy = false;
-                        let owners = render::OwnerGrid::from_patch(bounds, &patch);
+                        let _timer = RenderTimer::start("ui-full-submit");
+                        let owners = render::OwnerGrid::take_from_patch(bounds, &mut patch);
                         let physical_size = patch.size;
-                        let texture = ctx.load_texture(
-                            "disk-map",
-                            patch.image,
-                            egui::TextureOptions::NEAREST,
-                        );
+                        let first_frame = self.ui_scene.is_none();
+                        let texture = match self.ui_scene.take() {
+                            Some(UiScene {
+                                physical_size: previous_size,
+                                mut texture,
+                                owners: previous_owners,
+                                tiles: previous_tiles,
+                                ..
+                            }) if previous_size == physical_size
+                                && self.map_renderer.uses_metal() =>
+                            {
+                                defer_drop((previous_owners, previous_tiles));
+                                self.map_renderer.update(&mut texture, patch, false);
+                                texture
+                            }
+                            previous => {
+                                if let Some(previous) = previous {
+                                    defer_drop(previous);
+                                }
+                                self.map_renderer.create(ctx, patch)
+                            }
+                        };
+                        if first_frame && let Some(start) = self.trace_stream_started {
+                            RenderTimer::report("first-map-submitted", start);
+                        }
                         if new_root {
                             new_watch_root = Some((stats.root.clone(), stats.real_root.clone()));
                         }
                         self.selected = self.selected.filter(|id| tiles.contains_key(id));
                         self.stats = Some(stats);
-                        if let Some(old) = self.ui_scene.replace(UiScene {
+                        self.ui_scene = Some(UiScene {
                             generation,
                             mode,
                             bounds,
@@ -1562,13 +1729,11 @@ impl App {
                             texture,
                             owners,
                             tiles,
-                        }) {
-                            defer_drop(old);
-                        }
+                        });
                     }
                     WorkerEvent::Resized {
                         generation,
-                        patch,
+                        mut patch,
                         tiles,
                     } => {
                         if generation != worker.current_generation() {
@@ -1579,11 +1744,11 @@ impl App {
                         if let Some(scene) = self.ui_scene.as_mut()
                             && scene.generation == generation
                         {
-                            scene.owners = render::OwnerGrid::from_patch(scene.bounds, &patch);
+                            let _timer = RenderTimer::start("ui-resize-submit");
+                            scene.owners =
+                                render::OwnerGrid::take_from_patch(scene.bounds, &mut patch);
                             scene.physical_size = patch.size;
-                            scene
-                                .texture
-                                .set(patch.image, egui::TextureOptions::NEAREST);
+                            self.map_renderer.update(&mut scene.texture, patch, true);
                             scene.tiles = tiles;
                         }
                     }
@@ -1603,13 +1768,10 @@ impl App {
                         if let Some(scene) = self.ui_scene.as_mut()
                             && scene.generation == generation
                         {
+                            let _timer = RenderTimer::start("ui-dirty-submit");
                             for patch in patches {
                                 scene.owners.apply_patch(&patch);
-                                scene.texture.set_partial(
-                                    patch.origin,
-                                    patch.image,
-                                    egui::TextureOptions::NEAREST,
-                                );
+                                self.map_renderer.update(&mut scene.texture, patch, false);
                             }
                             for id in &removed_ids {
                                 scene.tiles.remove(id);
@@ -1624,6 +1786,9 @@ impl App {
                     }
                     WorkerEvent::StreamFinished { generation, stats } => {
                         if generation == worker.current_generation() {
+                            if let Some(start) = self.trace_stream_started.take() {
+                                RenderTimer::report("final-map-submitted", start);
+                            }
                             self.worker_busy = false;
                             new_watch_root = Some((stats.root.clone(), stats.real_root.clone()));
                             self.stats = Some(stats);
@@ -2109,27 +2274,83 @@ impl Drop for App {
     }
 }
 
-fn native_options() -> eframe::Result<eframe::NativeOptions> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupRenderer {
+    Glow,
+    #[cfg(target_os = "macos")]
+    WgpuCpu,
+    #[cfg(target_os = "macos")]
+    Metal,
+}
+
+impl StartupRenderer {
+    fn selected() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self::for_macos(std::env::var("VISUALIZE_DISK_RENDERER").ok().as_deref())
+        }
+        #[cfg(not(target_os = "macos"))]
+        Self::Glow
+    }
+
+    #[cfg(target_os = "macos")]
+    fn for_macos(override_name: Option<&str>) -> Self {
+        match override_name {
+            Some("glow") => Self::Glow,
+            Some("wgpu-cpu") => Self::WgpuCpu,
+            Some("metal") => Self::Metal,
+            _ if cfg!(target_arch = "aarch64") => Self::Metal,
+            _ => Self::Glow,
+        }
+    }
+}
+
+fn native_options(mode: StartupRenderer) -> eframe::Result<eframe::NativeOptions> {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/AppIcon.png"))
         .map_err(|error| eframe::Error::AppCreation(Box::new(error)))?;
+    let options = eframe::NativeOptions::default();
     Ok(eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_icon(icon)
             .with_inner_size([1180.0, 780.0])
             .with_min_inner_size([860.0, 560.0])
             .with_maximized(true),
-        renderer: eframe::Renderer::Glow,
-        ..Default::default()
+        renderer: match mode {
+            StartupRenderer::Glow => eframe::Renderer::Glow,
+            #[cfg(target_os = "macos")]
+            StartupRenderer::WgpuCpu | StartupRenderer::Metal => eframe::Renderer::Wgpu,
+        },
+        #[cfg(target_os = "macos")]
+        wgpu_options: {
+            let mut wgpu_options = options.wgpu_options;
+            if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut wgpu_options.wgpu_setup {
+                setup.instance_descriptor.backends = wgpu::Backends::METAL;
+            }
+            wgpu_options
+        },
+        ..options
     })
 }
 
 fn main() -> eframe::Result {
+    let mode = StartupRenderer::selected();
+    if render_trace_enabled() {
+        eprintln!("visualize-disk renderer {mode:?}");
+    }
     eframe::run_native(
         "Visualize Disk",
-        native_options()?,
-        Box::new(|cc| {
+        native_options(mode)?,
+        Box::new(move |cc| {
             configure(&cc.egui_ctx);
             let mut app = App::default();
+            #[cfg(target_os = "macos")]
+            if mode == StartupRenderer::Metal {
+                let state = cc
+                    .wgpu_render_state
+                    .as_ref()
+                    .ok_or("Metal renderer did not provide a GPU device")?;
+                app.map_renderer = MapRenderer::Metal(Box::new(gpu::Renderer::new(state)));
+            }
             app.start();
             Ok(Box::new(app))
         }),
@@ -2253,7 +2474,7 @@ mod tests {
 
     #[test]
     fn startup_uses_selected_transparent_artwork_as_runtime_icon() {
-        let options = native_options().unwrap();
+        let options = native_options(StartupRenderer::Glow).unwrap();
         let icon = options
             .viewport
             .icon
@@ -2262,6 +2483,94 @@ mod tests {
             eframe::icon_data::from_png_bytes(include_bytes!("../assets/AppIcon.png")).unwrap();
         assert_eq!(*icon, selected);
         assert_eq!(options.viewport.maximized, Some(true));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn metal_is_the_apple_silicon_default_with_renderer_overrides() {
+        let default = if cfg!(target_arch = "aarch64") {
+            StartupRenderer::Metal
+        } else {
+            StartupRenderer::Glow
+        };
+        assert_eq!(StartupRenderer::for_macos(None), default);
+        assert_eq!(
+            StartupRenderer::for_macos(Some("glow")),
+            StartupRenderer::Glow
+        );
+        assert_eq!(
+            StartupRenderer::for_macos(Some("wgpu-cpu")),
+            StartupRenderer::WgpuCpu
+        );
+        assert_eq!(
+            StartupRenderer::for_macos(Some("metal")),
+            StartupRenderer::Metal
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn metal_map_keeps_the_registration_through_patches_and_resize() {
+        use eframe::egui_wgpu::{RenderState, RendererOptions};
+
+        let options = native_options(StartupRenderer::Metal).unwrap();
+        let config = options.wgpu_options;
+        let instance = pollster::block_on(config.wgpu_setup.new_instance());
+        if pollster::block_on(instance.enumerate_adapters(wgpu::Backends::METAL)).is_empty() {
+            eprintln!("Skipping native map texture test: no Metal adapter available");
+            return;
+        }
+        let state = pollster::block_on(RenderState::create(
+            &config,
+            &instance,
+            None,
+            RendererOptions::default(),
+        ))
+        .unwrap();
+        assert_eq!(state.adapter.get_info().backend, wgpu::Backend::Metal);
+
+        let ctx = egui::Context::default();
+        configure(&ctx);
+        let mut app = App::default();
+        app.access = permission::Access::Granted;
+        app.map_renderer = MapRenderer::Metal(Box::new(gpu::Renderer::new(&state)));
+        app.pending_scan_result = Some(snapshot());
+        settle(&mut app, &ctx);
+        let scene = app.ui_scene.as_ref().unwrap();
+        let id = scene.texture.id();
+        assert!(matches!(id, egui::TextureId::User(_)));
+        assert!(state.renderer.read().texture(&id).is_some());
+
+        let mut updated = snapshot();
+        updated.files.remove(0);
+        app.pending_scan_result = Some(updated);
+        settle(&mut app, &ctx);
+        assert_eq!(app.stats.as_ref().unwrap().total_files, 2);
+        assert_eq!(app.ui_scene.as_ref().unwrap().texture.id(), id);
+
+        app.set_layout_mode(LayoutMode::FileCount);
+        settle(&mut app, &ctx);
+        let scene = app.ui_scene.as_ref().unwrap();
+        assert_eq!(scene.mode, LayoutMode::FileCount);
+        assert_eq!(scene.texture.id(), id);
+
+        let physical_size = [475, 271];
+        let worker = app.worker.as_ref().unwrap();
+        worker
+            .tx
+            .send(WorkerCmd::Resize {
+                generation: worker.current_generation(),
+                physical_size,
+            })
+            .unwrap();
+        app.worker_busy = true;
+        settle(&mut app, &ctx);
+        let scene = app.ui_scene.take().unwrap();
+        assert_eq!(scene.physical_size, physical_size);
+        assert_eq!(scene.texture.id(), id);
+        assert!(state.renderer.read().texture(&id).is_some());
+        drop(scene);
+        assert!(state.renderer.read().texture(&id).is_none());
     }
 
     #[test]
