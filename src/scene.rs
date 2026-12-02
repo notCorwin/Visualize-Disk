@@ -206,8 +206,7 @@ impl SceneTree {
     pub fn apply_stream_batch(&mut self, batch: scan::ScanBatch) -> Vec<usize> {
         self.skipped = self.skipped.max(batch.skipped);
         self.elapsed = self.elapsed.max(batch.elapsed);
-        let remain = 24usize.saturating_sub(self.errors.len());
-        self.errors.extend(batch.errors.into_iter().take(remain));
+        scan::merge_error_details(&mut self.errors, batch.errors);
 
         let mut facts = batch.directories;
         facts.sort_unstable_by(|a, b| {

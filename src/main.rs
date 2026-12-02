@@ -1910,90 +1910,131 @@ impl App {
         if dismiss {
             self.notice = None;
         }
-        if self.show_errors && self.access == permission::Access::Granted {
-            let mut open = true;
-            egui::Window::new("无法读取的路径")
-                .open(&mut open)
-                .default_width(540.0)
-                .default_height(280.0)
-                .show(ctx, |ui| {
-                    if let Some(stats) = &self.stats {
-                        egui::ScrollArea::vertical()
-                            .scroll_bar_visibility(
-                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
-                            )
-                            .max_height(360.0)
-                            .show(ui, |ui| {
-                                for error in &stats.errors {
-                                    ui.add(egui::Label::new(error).wrap());
-                                }
-                            });
-                    }
-                });
-            self.show_errors = open;
-        }
     }
 
-    fn status_bar(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::bottom("status")
-            .exact_size(36.0)
-            .frame(egui::Frame::new().fill(PANEL).inner_margin(8.0))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let status = if let Some(job) = &self.job {
-                        let p = *job.progress.lock().unwrap_or_else(|e| e.into_inner());
-                        let suffix = if self.stats.is_none() {
-                            ""
-                        } else if job.is_streaming() {
-                            " · 正在实时生成视图"
-                        } else {
-                            " · 当前为上次扫描结果"
-                        };
-                        format!(
-                            "扫描中 · {} 个文件 · {} · 跳过 {} 项{suffix}",
-                            p.files,
-                            bytes(p.bytes),
-                            p.skipped,
-                        )
-                    } else if let Some(stats) = &self.stats {
-                        let watch_tag = if self.watcher.is_some() {
-                            " · 实时监控"
-                        } else {
-                            ""
-                        };
-                        format!(
-                            "启动磁盘 · {:.1} 秒 · 跳过 {} 项{watch_tag}",
-                            stats.elapsed.as_secs_f64(),
-                            stats.skipped
-                        )
-                    } else {
-                        "启动磁盘 · 扫描已停止".into()
-                    };
-                    ui.add(egui::Label::new(RichText::new(status).small().color(MUTED)).truncate());
-                    if self.worker_busy {
-                        ui.spinner();
-                    }
-                    if let Some(stats) = &self.stats {
-                        let count = stats.errors.len();
-                        if count > 0
-                            && ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(format!("无法读取的路径（{count}）"))
-                                            .small()
-                                            .color(MUTED),
-                                    )
-                                    .small()
-                                    .frame_when_inactive(false),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                        {
-                            self.show_errors = true;
-                        }
-                    }
-                });
+    fn status_controls(&mut self, ui: &mut egui::Ui) -> Option<f32> {
+        let (status, skipped, is_elapsed) = if let Some(job) = &self.job {
+            let progress = *job.progress.lock().unwrap_or_else(|e| e.into_inner());
+            let status = if self.stats.is_none() {
+                format!("{} 个文件 · {}", progress.files, bytes(progress.bytes))
+            } else if job.is_streaming() {
+                String::new()
+            } else {
+                "当前为上次扫描结果".into()
+            };
+            (status, progress.skipped, false)
+        } else if let Some(stats) = &self.stats {
+            (
+                format!("{:.1} 秒", stats.elapsed.as_secs_f64()),
+                stats.skipped,
+                true,
+            )
+        } else {
+            ("扫描已停止".into(), 0, false)
+        };
+        let anchor = (skipped > 0).then(|| {
+            let trigger = ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(format!("跳过的路径与文件（{skipped}）"))
+                            .size(12.0)
+                            .color(MUTED),
+                    )
+                    .small()
+                    .frame(false),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if trigger.clicked() {
+                self.show_errors = !self.show_errors;
+            }
+            trigger.rect.left()
+        });
+        if !status.is_empty() {
+            let text = if is_elapsed {
+                RichText::new(&status).strong().color(ACCENT)
+            } else {
+                RichText::new(&status).size(12.0).color(MUTED)
+            };
+            ui.add(egui::Label::new(text).truncate())
+                .on_hover_text(status);
+        }
+        anchor
+    }
+
+    fn show_log_drawer(&mut self, ui: &egui::Ui, anchor: Option<f32>, top: f32) {
+        let Some(left) = anchor else {
+            self.show_errors = false;
+            return;
+        };
+        if !self.show_errors {
+            return;
+        }
+
+        let errors = self
+            .stats
+            .as_ref()
+            .map_or(&[][..], |stats| stats.errors.as_slice());
+        let bounds = ui.ctx().content_rect().shrink(8.0);
+        let width = bounds.width().min(480.0);
+        let left = left.clamp(bounds.left(), bounds.right() - width);
+        let list_height = ((bounds.bottom() - top) * 0.35).clamp(0.0, 180.0);
+        let header_height = 24.0;
+        let drawer = egui::Area::new(egui::Id::unique("scan_log"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new(left, top))
+            .default_size(Vec2::new(width, list_height + header_height + 46.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .stroke(egui::Stroke::new(1.0, BG))
+                    .inner_margin(12.0)
+                    .corner_radius(egui::CornerRadius {
+                        sw: 8,
+                        se: 8,
+                        ..Default::default()
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(width - 26.0);
+                        let close = ui
+                            .allocate_ui_with_layout(
+                                Vec2::new(ui.available_width(), header_height),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let close =
+                                        ui.add(egui::Button::new("关闭").frame(false)).clicked();
+                                    ui.with_layout(
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(RichText::new("跳过的路径与文件").strong());
+                                        },
+                                    );
+                                    close
+                                },
+                            )
+                            .inner;
+                        ui.separator();
+                        egui::ScrollArea::vertical()
+                            .max_height(list_height)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 5.0;
+                                let description = if errors.is_empty() {
+                                    "暂无读取错误详情。"
+                                } else {
+                                    "读取错误详情（最多保留 24 条）"
+                                };
+                                ui.label(RichText::new(description).color(MUTED));
+                                for error in errors {
+                                    wrapped_text(ui, error.clone(), 14.0, TEXT);
+                                }
+                            });
+                        close
+                    })
+                    .inner
             });
+        if drawer.inner {
+            self.show_errors = false;
+        }
     }
 
     fn ui_root(&mut self, ui: &mut egui::Ui) {
@@ -2085,7 +2126,9 @@ impl App {
             .ui_scene
             .as_ref()
             .map_or(layout_mode, |scene| scene.mode);
-        egui::Panel::top("toolbar")
+        let scanning = self.job.is_some();
+        let toolbar = egui::Panel::top("toolbar")
+            .show_separator_line(!scanning)
             .frame(egui::Frame::new().fill(PANEL).inner_margin(16.0))
             .show(ui, |ui| {
                 let padding = ui.spacing().button_padding;
@@ -2130,8 +2173,8 @@ impl App {
                     ui.selectable_value(&mut layout_mode, LayoutMode::Size, "按大小");
                     ui.selectable_value(&mut layout_mode, LayoutMode::FileCount, "按文件数")
                         .on_hover_text("显示没有子文件夹的文件夹，面积按其中的文件数量计算。");
-                    if let Some(stats) = &self.stats {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(stats) = &self.stats {
                             let count = format!("{} 个文件", stats.displayed_files(displayed_mode));
                             match displayed_mode {
                                 LayoutMode::Size => {
@@ -2148,14 +2191,35 @@ impl App {
                                         .on_hover_text("图中所有文件夹的文件总数");
                                 }
                             }
-                        });
-                    }
-                });
+                        }
+                        self.status_controls(ui)
+                    })
+                    .inner
+                })
+                .inner
             });
+        if scanning {
+            let rect = toolbar.response.rect;
+            let track = Rect::from_min_max(
+                Pos2::new(rect.left(), rect.bottom() - 2.0),
+                rect.right_bottom(),
+            );
+            let painter = ui.painter_at(track);
+            painter.rect_filled(track, 0.0, ACCENT.gamma_multiply(0.22));
+            let segment = track.width() * 0.25;
+            let phase = (ctx.input(|input| input.time) / 1.6).fract() as f32;
+            let left = track.left() - segment + phase * (track.width() + segment);
+            painter.rect_filled(
+                Rect::from_min_size(Pos2::new(left, track.top()), Vec2::new(segment, 2.0)),
+                0.0,
+                ACCENT,
+            );
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+        self.show_log_drawer(ui, toolbar.inner, toolbar.response.rect.bottom());
         self.set_layout_mode(layout_mode);
 
         if self.stats.is_none() && self.pending_scan_result.is_none() && self.job.is_none() {
-            self.status_bar(ui);
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(BG).inner_margin(12.0))
                 .show(ui, |ui| {
@@ -2173,7 +2237,6 @@ impl App {
             return;
         }
 
-        self.status_bar(ui);
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG).inner_margin(12.0))
             .show(ui, |ui| {
@@ -2503,6 +2566,102 @@ mod tests {
             eframe::icon_data::from_png_bytes(include_bytes!("../assets/AppIcon.png")).unwrap();
         assert_eq!(*icon, selected);
         assert_eq!(options.viewport.maximized, Some(true));
+    }
+
+    #[test]
+    fn scan_log_drawer_toggles_from_the_toolbar() {
+        let root = PathBuf::from("/disk");
+        let mut app = App::default();
+        app.access = permission::Access::Granted;
+        app.stats = Some(SceneStats {
+            root: root.clone(),
+            real_root: root,
+            total_files: 0,
+            leaf_files: 0,
+            total_bytes: 0,
+            skipped: 107_462,
+            errors: (0..24).map(|i| format!("/disk/unreadable/{i}")).collect(),
+            elapsed: Duration::ZERO,
+        });
+        let ctx = egui::Context::default();
+        ctx.set_theme(egui::Theme::Dark);
+        ctx.style_mut_of(egui::Theme::Dark, |style| style.animation_time = 0.0);
+        let mut frame = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.ui_root(ui));
+            output.textures_delta.clear();
+            (app.canvas_rect.unwrap(), output.shapes)
+        };
+        let (collapsed, shapes) = frame(vec![]);
+        let trigger = shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text)
+                    if text.galley.text() == "跳过的路径与文件（107462）" =>
+                {
+                    Some(text.pos + text.galley.rect.center().to_vec2())
+                }
+                _ => None,
+            })
+            .expect("toolbar shows the scan log button");
+        let mode = shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) if text.galley.text() == "按大小" => {
+                    Some(text.pos + text.galley.rect.center().to_vec2())
+                }
+                _ => None,
+            })
+            .expect("toolbar shows the layout mode");
+        assert!((mode.y - trigger.y).abs() <= 2.0);
+
+        let mut click = |pos| {
+            for pressed in [true, false] {
+                frame(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+            }
+            let mut settled = frame(vec![]);
+            for _ in 0..20 {
+                settled = frame(vec![]);
+            }
+            settled
+        };
+        let (remaining, opened) = click(trigger);
+        assert_eq!(remaining, collapsed);
+        let drawer = ctx
+            .memory(|memory| memory.area_rect(egui::Id::unique("scan_log")))
+            .unwrap();
+        assert!(
+            drawer.height() <= 240.0 && drawer.top() > trigger.y,
+            "{drawer:?}"
+        );
+        let close = opened
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) if text.galley.text() == "关闭" => {
+                    Some(text.pos + text.galley.rect.center().to_vec2())
+                }
+                _ => None,
+            })
+            .expect("open drawer shows its close button");
+        assert!(close.y > trigger.y);
+        assert!(close.x < trigger.x + 480.0);
+        let (_, closed) = click(close);
+        assert!(!closed.iter().any(|shape| matches!(
+            &shape.shape,
+            egui::epaint::Shape::Text(text) if text.galley.text() == "关闭"
+        )));
     }
 
     #[test]

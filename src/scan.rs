@@ -135,8 +135,7 @@ impl ScanBatch {
         } else {
             self.files.append(&mut other.files);
         }
-        let remain = 24usize.saturating_sub(self.errors.len());
-        self.errors.extend(other.errors.into_iter().take(remain));
+        merge_error_details(&mut self.errors, other.errors);
         self.skipped = self.skipped.max(other.skipped);
         self.elapsed = self.elapsed.max(other.elapsed);
     }
@@ -407,7 +406,7 @@ struct TraversalState {
     files: Vec<FileEntry>,
     directories: Vec<DirectoryFact>,
     errors: Vec<String>,
-    total_errors: usize,
+    logged_errors: HashSet<String>,
     deferred_data: Option<PendingDirectory>,
     root_failure: Option<String>,
     last_flush: Instant,
@@ -422,13 +421,21 @@ impl Default for TraversalState {
 }
 
 impl TraversalState {
+    fn log_error(&mut self, detail: String) {
+        if self.logged_errors.len() < ERROR_DETAIL_LIMIT
+            && self.logged_errors.insert(detail.clone())
+        {
+            self.errors.push(detail);
+        }
+    }
+
     fn new(started: Instant) -> Self {
         Self {
             visited: HashSet::new(),
             files: Vec::new(),
             directories: Vec::new(),
             errors: Vec::new(),
-            total_errors: 0,
+            logged_errors: HashSet::new(),
             deferred_data: None,
             root_failure: None,
             last_flush: started,
@@ -531,12 +538,9 @@ impl Traversal<'_> {
                 } else {
                     state.files.append(&mut report.files);
                 }
-                let retain_errors = 24usize.saturating_sub(state.total_errors);
-                let added_errors = report.errors.len().min(retain_errors);
-                state
-                    .errors
-                    .extend(report.errors.into_iter().take(added_errors));
-                state.total_errors += added_errors;
+                for error in report.errors {
+                    state.log_error(error);
+                }
                 let children: Vec<_> = report
                     .directories
                     .into_iter()
@@ -604,12 +608,10 @@ impl Traversal<'_> {
         }
         if outcome.is_err() {
             let mut state = self.state.lock().unwrap();
-            if state.errors.len() < 24 {
-                state.errors.push(format!(
-                    "{}：无法确认是否位于废纸篓，已跳过；请检查磁盘和访问权限。",
-                    path.display()
-                ));
-            }
+            state.log_error(format!(
+                "{}：无法确认是否位于废纸篓，已跳过；请检查磁盘和访问权限。",
+                path.display()
+            ));
         }
         publish(
             self.progress,
@@ -1231,6 +1233,22 @@ fn root_error(error: &std::io::Error) -> String {
     }
 }
 
+pub(crate) const ERROR_DETAIL_LIMIT: usize = 24;
+
+pub(crate) fn merge_error_details(
+    details: &mut Vec<String>,
+    incoming: impl IntoIterator<Item = String>,
+) {
+    for detail in incoming {
+        if details.len() >= ERROR_DETAIL_LIMIT {
+            break;
+        }
+        if !details.contains(&detail) {
+            details.push(detail);
+        }
+    }
+}
+
 fn record_error(
     state: &mut ScanProgress,
     errors: &mut Vec<String>,
@@ -1239,19 +1257,37 @@ fn record_error(
 ) {
     state.skipped += 1;
     // Bound diagnostic memory even when scanning inaccessible system trees.
-    if errors.len() < 24 {
+    if errors.len() < ERROR_DETAIL_LIMIT {
         let reason = match error.kind() {
             std::io::ErrorKind::PermissionDenied => "无访问权限",
             std::io::ErrorKind::NotFound => "扫描期间已移除",
             _ => "无法读取",
         };
-        errors.push(format!("{}：{reason}", path.display()));
+        merge_error_details(errors, [format!("{}：{reason}", path.display())]);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_error_details_do_not_take_slots_after_a_stream_flush() {
+        let mut state = TraversalState::default();
+        for index in 0..ERROR_DETAIL_LIMIT - 1 {
+            state.log_error(format!("/dir/{index}：无访问权限"));
+        }
+        let mut first_batch = std::mem::take(&mut state.errors);
+        state.log_error(first_batch[0].clone());
+        let last_detail = "/dir/0：扫描期间已移除".to_owned();
+        state.log_error(last_detail.clone());
+        assert_eq!(state.errors, [last_detail.clone()]);
+
+        let replayed = first_batch[0].clone();
+        merge_error_details(&mut first_batch, [replayed, last_detail.clone()]);
+        assert_eq!(first_batch.len(), ERROR_DETAIL_LIMIT);
+        assert_eq!(first_batch.last(), Some(&last_detail));
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
