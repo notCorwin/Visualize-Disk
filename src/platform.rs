@@ -11,30 +11,6 @@ pub const REVEAL_LABEL: &str = if cfg!(windows) {
     "在 Finder 中显示"
 };
 
-pub fn font_paths() -> Vec<PathBuf> {
-    #[cfg(windows)]
-    {
-        windows_directory()
-            .map(|directory| {
-                ["msyh.ttc", "msyh.ttf", "simsun.ttc"]
-                    .into_iter()
-                    .map(|name| directory.join("Fonts").join(name))
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-    #[cfg(not(windows))]
-    {
-        [
-            "/System/Library/Fonts/STHeiti Medium.ttc",
-            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-        ]
-        .into_iter()
-        .map(PathBuf::from)
-        .collect()
-    }
-}
-
 pub fn scan_root() -> Result<PathBuf, String> {
     #[cfg(windows)]
     {
@@ -123,12 +99,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn system_root_and_chinese_font_are_resolved_from_windows() {
+    fn system_root_is_resolved_from_windows() {
         let root = scan_root().unwrap();
         assert!(root.is_absolute());
         assert!(root.parent().is_none());
         assert!(windows_directory().unwrap().starts_with(&root));
-        assert!(font_paths().iter().any(|path| path.is_file()));
         assert_eq!(
             crate::permission::check(),
             crate::permission::Access::Granted

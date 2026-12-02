@@ -103,26 +103,7 @@ pub(crate) fn color(path: &Path) -> Color32 {
 }
 
 fn configure(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    for path in platform::font_paths() {
-        if let Ok(data) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert("chinese".into(), egui::FontData::from_owned(data).into());
-            fonts
-                .families
-                .entry(egui::FontFamily::Proportional)
-                .or_default()
-                .push("chinese".into());
-            fonts
-                .families
-                .entry(egui::FontFamily::Monospace)
-                .or_default()
-                .push("chinese".into());
-            break;
-        }
-    }
-    ctx.set_fonts(fonts);
+    configure_fonts(ctx);
     ctx.set_theme(egui::Theme::Dark);
     let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
     style.visuals = egui::Visuals::dark();
@@ -141,6 +122,44 @@ fn configure(ctx: &egui::Context) {
         .text_styles
         .insert(egui::TextStyle::Button, FontId::proportional(14.0));
     ctx.set_style_of(egui::Theme::Dark, style);
+}
+
+fn configure_fonts(ctx: &egui::Context) {
+    use fontique::{Collection, GenericFamily, QueryStatus, SourceCache};
+
+    let fallback =
+        egui_system_font_provider::SystemFontProvider::new().with_locale(Some("zh-Hans"));
+    ctx.add_font_provider(Arc::new(fallback));
+
+    let mut fonts = egui::FontDefinitions::default();
+    let mut collection = Collection::default();
+    let mut sources = SourceCache::default();
+    for (family, name, candidates) in [
+        (
+            egui::FontFamily::Proportional,
+            "system-ui",
+            [GenericFamily::SystemUi, GenericFamily::SansSerif].as_slice(),
+        ),
+        (
+            egui::FontFamily::Monospace,
+            "system-monospace",
+            [GenericFamily::Monospace].as_slice(),
+        ),
+    ] {
+        let mut query = collection.query(&mut sources);
+        query.set_families(candidates.iter().copied());
+        let mut face = None;
+        query.matches_with(|font| {
+            let (bytes, _) = font.blob.clone().into_raw_parts();
+            face = Some(egui::FontData::from_blob(bytes, font.index));
+            QueryStatus::Stop
+        });
+        if let Some(face) = face {
+            fonts.font_data.insert(name.into(), face.into());
+            fonts.families.insert(family, vec![name.into()]);
+        }
+    }
+    ctx.set_fonts(fonts);
 }
 
 fn wrapped_text(ui: &mut egui::Ui, text: String, size: f32, color: Color32) -> egui::Response {
@@ -2320,6 +2339,7 @@ fn native_options(mode: StartupRenderer) -> eframe::Result<eframe::NativeOptions
             #[cfg(target_os = "macos")]
             StartupRenderer::WgpuCpu | StartupRenderer::Metal => eframe::Renderer::Wgpu,
         },
+        system_font_fallback: false, // configure_fonts sets the locale for the system provider.
         #[cfg(target_os = "macos")]
         wgpu_options: {
             let mut wgpu_options = options.wgpu_options;
@@ -2483,6 +2503,37 @@ mod tests {
             eframe::icon_data::from_png_bytes(include_bytes!("../assets/AppIcon.png")).unwrap();
         assert_eq!(*icon, selected);
         assert_eq!(options.viewport.maximized, Some(true));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn interface_uses_system_fonts_for_mixed_text() {
+        let ctx = egui::Context::default();
+        configure(&ctx);
+        let font = FontId::proportional(14.0);
+        let text = "在 Finder 中显示 · 无法读取的路径（3）";
+
+        for scale in [1.0, 2.0] {
+            let mut input = egui::RawInput::default();
+            input
+                .viewports
+                .get_mut(&input.viewport_id)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            let mut output = ctx.run_ui(input, |ui| {
+                assert_eq!(ui.ctx().pixels_per_point(), scale);
+                ui.fonts_mut(|fonts| {
+                    assert_eq!(fonts.definitions().families[&font.family], ["system-ui"]);
+                    for c in text.chars() {
+                        assert!(fonts.has_glyph(&font, c), "system fonts lack {c:?}");
+                    }
+                });
+                ui.label(RichText::new(text).font(font.clone()));
+            });
+            assert!(!output.textures_delta.set.is_empty());
+            output.textures_delta.clear();
+            assert!(!output.shapes.is_empty());
+        }
     }
 
     #[test]
