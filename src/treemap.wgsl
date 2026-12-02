@@ -92,14 +92,33 @@ fn illuminate(color: vec4<f32>, world: vec2<f32>) -> vec4<f32> {
     let vertical = vec2<f32>(0.0, 0.6);
     let gx = (sample_height(world + horizontal) - sample_height(world - horizontal)) / 1.2;
     let gy = (sample_height(world + vertical) - sample_height(world - vertical)) / 1.2;
-    let normal = clamp(0.38 * (gx + gy) / (1.0 + sqrt(gx * gx + gy * gy)), -0.32, 0.30);
-    let light = normal - 0.38 * contact_occlusion(world);
+    let normal = clamp(0.46 * (gx + gy) / (1.0 + sqrt(gx * gx + gy * gy)), -0.36, 0.34);
+    let light = normal - 0.48 * contact_occlusion(world);
     var channels = color.rgb * (1.0 + light);
     if light >= 0.0 {
         channels = color.rgb + (vec3<f32>(color.a) - color.rgb) * light;
     }
     // CPU Color32 rounds positive channel values toward the nearest byte.
     return vec4<f32>(floor(channels * 255.0 + 0.5) / 255.0, color.a);
+}
+
+// Match CPU `tile_grain_delta` using global full-canvas pixel coordinates.
+fn tile_grain_delta(pixel: vec2<u32>, level: u32) -> f32 {
+    if level == 0u {
+        return 0.0;
+    }
+    var h = (pixel.x * 0x9e3779b1u) ^ (pixel.y * 0x85ebca77u);
+    h = h ^ (h >> 15u);
+    h = h * 0x2c1b3c6du;
+    h = h ^ (h >> 12u);
+    let centered = f32(h >> 24u) * (1.0 / 127.5) - 1.0;
+    var amp = 0.060;
+    if level == 1u {
+        amp = 0.025;
+    } else if level == 2u {
+        amp = 0.042;
+    }
+    return centered * amp;
 }
 
 // Match the CPU's positive-byte rounding and premultiplied color bounds.
@@ -167,7 +186,19 @@ fn paint(@builtin(global_invocation_id) thread: vec3<u32>) {
         if primitive.material.y == 0u {
             let gradient = bitcast<vec4<f32>>(primitive.geometry);
             let row = gradient.x + f32(pixel.y) * gradient.z;
-            color = shade(primitive.material.x, row + f32(pixel.x) * gradient.y);
+            var factor = row + f32(pixel.x) * gradient.y
+                + tile_grain_delta(pixel, primitive.material.z);
+            let edges = primitive.material.w;
+            let is_shadow = ((edges & 4u) != 0u && local.x + 1u == primitive.bounds.z)
+                || ((edges & 8u) != 0u && local.y + 1u == primitive.bounds.w);
+            let is_light = ((edges & 1u) != 0u && local.x == primitive.bounds.x)
+                || ((edges & 2u) != 0u && local.y == primitive.bounds.y);
+            if is_shadow {
+                factor = factor * 0.78;
+            } else if is_light {
+                factor = factor * 1.07;
+            }
+            color = shade(primitive.material.x, max(factor, 0.0));
             file = true;
             break;
         }

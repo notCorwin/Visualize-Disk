@@ -30,19 +30,17 @@ const PANEL: Color32 = Color32::from_rgb(26, 31, 39);
 const TEXT: Color32 = Color32::from_rgb(226, 232, 239);
 const MUTED: Color32 = Color32::from_rgb(143, 158, 176);
 const ACCENT: Color32 = Color32::from_rgb(104, 196, 190);
-const PALETTE: [Color32; 12] = {
-    const PINE: Color32 = Color32::from_rgb(0x53, 0x7c, 0x6e);
-    const BLUE_GRAY: Color32 = Color32::from_rgb(0x66, 0x81, 0x8d);
-    const BRASS: Color32 = Color32::from_rgb(0xa4, 0x8b, 0x62);
-    const TERRACOTTA: Color32 = Color32::from_rgb(0xb4, 0x7c, 0x66);
-    const MOSS: Color32 = Color32::from_rgb(0x7c, 0x8b, 0x70);
-    const SLATE: Color32 = Color32::from_rgb(0x6c, 0x74, 0x80);
-
-    [
-        PINE, BLUE_GRAY, SLATE, BRASS, MOSS, TERRACOTTA, BLUE_GRAY, SLATE, PINE, PINE, MOSS,
-        BLUE_GRAY,
-    ]
-};
+pub(crate) const PALETTE_LEN: usize = 4;
+// Four-color architectural palette staggered across perceptual luminance
+// (CIELAB L* ≈ 35.8, 48.8, 57.3, 68.5) so every adjacent pair separates in
+// both hue and monochrome value without glaring in dark mode.
+const PALETTE: [Color32; PALETTE_LEN] = [
+    Color32::from_rgb(0x45, 0x56, 0x67), // Deep Slate
+    Color32::from_rgb(0x4E, 0x7D, 0x70), // Pine Sage
+    Color32::from_rgb(0xBC, 0x79, 0x60), // Terracotta
+    Color32::from_rgb(0xB3, 0xA6, 0x88), // Warm Linen
+];
+const FILE_VALUE_STEPS: [f32; PALETTE_LEN] = [0.92, 0.98, 1.03, 1.09];
 
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(180);
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(120);
@@ -96,10 +94,21 @@ fn bytes(n: u64) -> String {
     }
 }
 
-pub(crate) fn color(path: &Path) -> Color32 {
+pub(crate) fn preferred_color_index(path: &Path) -> u8 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     path.hash(&mut h);
-    PALETTE[(h.finish() as usize) % PALETTE.len()]
+    (h.finish() as usize % PALETTE_LEN) as u8
+}
+
+/// Resolve a 4-color slot index with subtle depth lift (stacked-plate aerial
+/// perspective) and optional sibling-file luminance variation.
+pub(crate) fn tile_color(color_idx: u8, depth: u8, file_variant: Option<u8>) -> Color32 {
+    let base = PALETTE[(color_idx as usize) % PALETTE_LEN];
+    let depth_lift = 1.0 + (depth as f32 * 0.024).min(0.12);
+    let variant = file_variant.map_or(1.0, |v| FILE_VALUE_STEPS[(v as usize) % PALETTE_LEN]);
+    let factor = depth_lift * variant;
+    let scale = |channel: u8| (channel as f32 * factor).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(scale(base.r()), scale(base.g()), scale(base.b()))
 }
 
 fn configure(ctx: &egui::Context) {
@@ -2294,6 +2303,16 @@ impl App {
                                 Vec2::new(r.w * scale.x, r.h * scale.y),
                             );
                             if rect.width() > 1.0 && rect.height() > 1.0 {
+                                if rect.width() > width * 2.0 + 3.0
+                                    && rect.height() > width * 2.0 + 3.0
+                                {
+                                    painter.rect_stroke(
+                                        rect.shrink(width + 0.5),
+                                        0.0,
+                                        egui::Stroke::new(1.0, BG),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
                                 painter.rect_stroke(
                                     rect.shrink(0.5),
                                     0.0,

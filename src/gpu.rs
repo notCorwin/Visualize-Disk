@@ -470,6 +470,7 @@ mod tests {
                 id: 1,
                 rect: nested.top,
                 color: Color32::from_rgb(83, 124, 110),
+                grain: 2,
             },
             RenderEntry {
                 id: 2,
@@ -480,6 +481,7 @@ mod tests {
                     h: 15.5,
                 },
                 color: Color32::from_rgba_premultiplied(86, 56, 22, 128),
+                grain: 0,
             },
         ];
         let token = AtomicU64::new(1);
@@ -589,6 +591,7 @@ mod tests {
                                 h: 10.5,
                             },
                             color: Color32::from_rgb(83, 124, 110),
+                            grain: 1,
                         });
                     }
                 }

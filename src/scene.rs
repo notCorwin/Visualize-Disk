@@ -57,7 +57,7 @@ struct FileNode {
 struct DirNode {
     id: NodeId,
     path: PathBuf,
-    color: Color32,
+    preferred_color: u8,
     parent: Option<usize>,
     identity: FileIdentity,
     enumeration_complete: bool,
@@ -144,11 +144,11 @@ impl SceneTree {
     ) -> usize {
         let idx = self.dirs.len();
         let id = self.alloc_id(NodeLoc::dir(idx));
-        let color = crate::color(&path);
+        let preferred_color = crate::preferred_color_index(&path);
         let node = DirNode {
             id,
             path: path.clone(),
-            color,
+            preferred_color,
             parent,
             identity,
             enumeration_complete,
@@ -917,9 +917,9 @@ enum SlotKey {
 
 #[derive(Clone, Copy)]
 enum VisualItem {
-    File(NodeId, Color32),
-    FolderTile(NodeId, Color32),
-    SubdirContainer(usize),
+    File(NodeId, u8),
+    FolderTile(NodeId, u8, u8),
+    SubdirContainer(usize, u8),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -928,6 +928,7 @@ struct LaidOutTile {
     id: NodeId,
     rect: Rect,
     color: Color32,
+    grain: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -935,7 +936,9 @@ struct DirLayout {
     bounds: Rect,
     platform: Option<Platform>,
     depth: u8,
+    hue_idx: u8,
     split_tree: SplitTree<SlotKey>,
+    slot_colors: HashMap<SlotKey, u8>,
     tiles: Vec<LaidOutTile>,
     children: Vec<(usize, Rect)>,
 }
@@ -985,10 +988,15 @@ impl LayoutTree {
         token: &AtomicU64,
         generation: u64,
     ) -> bool {
+        let root_hue = scene
+            .dirs
+            .get(root_idx)
+            .and_then(|d| d.as_ref())
+            .map_or(0, |d| d.preferred_color);
         let mut queue = VecDeque::new();
-        queue.push_back((root_idx, root_bounds, root_depth));
+        queue.push_back((root_idx, root_bounds, root_depth, root_hue));
 
-        while let Some((dir_idx, bounds, depth)) = queue.pop_front() {
+        while let Some((dir_idx, bounds, depth, dir_hue)) = queue.pop_front() {
             if token.load(Ordering::Relaxed) != generation {
                 return false;
             }
@@ -1000,7 +1008,9 @@ impl LayoutTree {
                             bounds,
                             platform: None,
                             depth: 0,
+                            hue_idx: dir_hue,
                             split_tree: SplitTree::empty(),
+                            slot_colors: HashMap::new(),
                             tiles: Vec::new(),
                             children: Vec::new(),
                         },
@@ -1015,6 +1025,7 @@ impl LayoutTree {
 
             let mut laid_tiles = Vec::new();
             let mut laid_children = Vec::new();
+            let mut slot_colors = HashMap::new();
             let split_tree = if !items.is_empty() && render::valid(content) {
                 let weights: Vec<(SlotKey, u64)> = items.iter().map(|&(k, _, w)| (k, w)).collect();
                 let Some(tree) = SplitTree::build_with_cancel(&weights, content, token, generation)
@@ -1023,19 +1034,40 @@ impl LayoutTree {
                 };
                 let meta: HashMap<SlotKey, VisualItem> =
                     items.iter().map(|&(k, v, _)| (k, v)).collect();
-                for (key, rect) in tree.evaluate(content) {
-                    match resolve_visual_item(scene, meta[&key], rect, self.pixel_size, self.mode) {
-                        VisualItem::File(id, color) | VisualItem::FolderTile(id, color) => {
+                let evaluated: Vec<(SlotKey, Rect, VisualItem)> = tree
+                    .evaluate(content)
+                    .into_iter()
+                    .map(|(key, rect)| {
+                        let resolved =
+                            resolve_visual_item(scene, meta[&key], rect, self.pixel_size, self.mode);
+                        (key, rect, resolved)
+                    })
+                    .collect();
+                slot_colors = color_dir_slots(&evaluated, dir_hue, self.pixel_size);
+                for (key, rect, item) in evaluated {
+                    let assigned = slot_colors.get(&key).copied().unwrap_or(0);
+                    match item {
+                        VisualItem::File(id, _) => {
                             laid_tiles.push(LaidOutTile {
                                 key,
                                 id,
                                 rect,
-                                color,
+                                color: crate::tile_color(dir_hue, next_depth, Some(assigned)),
+                                grain: 0,
                             });
                         }
-                        VisualItem::SubdirContainer(child_idx) => {
+                        VisualItem::FolderTile(id, _, grain) => {
+                            laid_tiles.push(LaidOutTile {
+                                key,
+                                id,
+                                rect,
+                                color: crate::tile_color(assigned, next_depth, None),
+                                grain,
+                            });
+                        }
+                        VisualItem::SubdirContainer(child_idx, _) => {
                             laid_children.push((child_idx, rect));
-                            queue.push_back((child_idx, rect, next_depth));
+                            queue.push_back((child_idx, rect, next_depth, assigned));
                         }
                     }
                 }
@@ -1050,7 +1082,9 @@ impl LayoutTree {
                     bounds,
                     platform,
                     depth,
+                    hue_idx: dir_hue,
                     split_tree,
+                    slot_colors,
                     tiles: laid_tiles,
                     children: laid_children,
                 },
@@ -1130,15 +1164,23 @@ impl LayoutTree {
             old_bounds: Rect,
             new_bounds: Rect,
             depth: u8,
+            hue_idx: u8,
             collapsing: bool,
         }
 
+        let root_hue = self
+            .dirs
+            .get(&0)
+            .map(|d| d.hue_idx)
+            .or_else(|| scene.dirs.first().and_then(|d| d.as_ref()).map(|d| d.preferred_color))
+            .unwrap_or(0);
         let mut queue = VecDeque::new();
         queue.push_back(UpdateTask {
             dir_idx: 0,
             old_bounds: self.bounds,
             new_bounds: self.bounds,
             depth: 0,
+            hue_idx: root_hue,
             collapsing: false,
         });
 
@@ -1155,6 +1197,7 @@ impl LayoutTree {
                 old_bounds,
                 new_bounds,
                 depth,
+                hue_idx,
                 collapsing,
             } = task;
 
@@ -1176,6 +1219,7 @@ impl LayoutTree {
                         old_bounds: child_old,
                         new_bounds: center_rect(new_bounds),
                         depth: depth.saturating_add(1),
+                        hue_idx: 0,
                         collapsing: true,
                     });
                 }
@@ -1198,7 +1242,8 @@ impl LayoutTree {
                 let bounds_same = bounds_within_tol(existing.bounds, new_bounds, skip_tol);
                 let platform_same =
                     existing.platform.is_some() == platform.is_some() && existing.depth == depth;
-                if !is_dirty && bounds_same && platform_same {
+                let hue_same = existing.hue_idx == hue_idx;
+                if !is_dirty && bounds_same && platform_same && hue_same {
                     // Completely untouched subtree: zero work, zero raster.
                     continue;
                 }
@@ -1223,15 +1268,27 @@ impl LayoutTree {
 
                 let mut laid_tiles = Vec::new();
                 let mut laid_children = Vec::new();
+                let evaluated: Vec<(SlotKey, Rect, VisualItem)> = split_tree
+                    .evaluate(new_content)
+                    .into_iter()
+                    .map(|(key, to)| {
+                        let resolved =
+                            resolve_visual_item(scene, meta[&key], to, self.pixel_size, self.mode);
+                        (key, to, resolved)
+                    })
+                    .collect();
+                let slot_colors = color_dir_slots(&evaluated, hue_idx, self.pixel_size);
 
-                for (key, to) in split_tree.evaluate(new_content) {
-                    match resolve_visual_item(scene, meta[&key], to, self.pixel_size, self.mode) {
-                        VisualItem::File(id, color) | VisualItem::FolderTile(id, color) => {
+                for (key, to, item) in evaluated {
+                    let assigned = slot_colors.get(&key).copied().unwrap_or(0);
+                    match item {
+                        VisualItem::File(id, _) => {
                             laid_tiles.push(LaidOutTile {
                                 key,
                                 id,
                                 rect: to,
-                                color,
+                                color: crate::tile_color(hue_idx, next_depth, Some(assigned)),
+                                grain: 0,
                             });
                             if to.w >= visible_min
                                 && to.h >= visible_min
@@ -1240,13 +1297,29 @@ impl LayoutTree {
                                 upserted_tiles.push(info);
                             }
                         }
-                        VisualItem::SubdirContainer(child_idx) => {
+                        VisualItem::FolderTile(id, _, grain) => {
+                            laid_tiles.push(LaidOutTile {
+                                key,
+                                id,
+                                rect: to,
+                                color: crate::tile_color(assigned, next_depth, None),
+                                grain,
+                            });
+                            if to.w >= visible_min
+                                && to.h >= visible_min
+                                && let Some(info) = scene.tile_info(id, to)
+                            {
+                                upserted_tiles.push(info);
+                            }
+                        }
+                        VisualItem::SubdirContainer(child_idx, _) => {
                             laid_children.push((child_idx, to));
                             queue.push_back(UpdateTask {
                                 dir_idx: child_idx,
                                 old_bounds: to,
                                 new_bounds: to,
                                 depth: next_depth,
+                                hue_idx: assigned,
                                 collapsing: false,
                             });
                         }
@@ -1259,7 +1332,9 @@ impl LayoutTree {
                         bounds: new_bounds,
                         platform,
                         depth,
+                        hue_idx,
                         split_tree,
+                        slot_colors,
                         tiles: laid_tiles,
                         children: laid_children,
                     },
@@ -1270,6 +1345,7 @@ impl LayoutTree {
             // Subcase 2b: Existing directory container being synchronized in-place.
             let old_platform = existing.platform;
             let old_content = layout_content(existing.bounds, old_platform, self.mode);
+            let hue_changed = existing.hue_idx != hue_idx;
             let outer_moved = !bounds_within_tol(existing.bounds, new_bounds, skip_tol)
                 || old_platform.is_some() != platform.is_some()
                 || existing.depth != depth;
@@ -1294,8 +1370,8 @@ impl LayoutTree {
                     new_content
                 };
 
-            let old_tiles_by_key: HashMap<SlotKey, NodeId> =
-                existing.tiles.iter().map(|t| (t.key, t.id)).collect();
+            let old_tiles_by_key: HashMap<SlotKey, LaidOutTile> =
+                existing.tiles.iter().map(|t| (t.key, *t)).collect();
             let weights: Vec<(SlotKey, u64)> = items.iter().map(|&(k, _, w)| (k, w)).collect();
             let meta: HashMap<SlotKey, VisualItem> =
                 items.iter().map(|&(k, v, _)| (k, v)).collect();
@@ -1359,10 +1435,40 @@ impl LayoutTree {
                 entries
             };
 
+            // Resolve active entries first so we can update per-directory 4-coloring
+            // with strict 1-hop bounded churn (preserving surviving slot colors).
+            let mut active_slots: Vec<(SlotKey, Rect, VisualItem, bool)> =
+                Vec::with_capacity(entries.len());
+            let mut resolved_entries: Vec<(SyncEntry<SlotKey>, Option<VisualItem>)> =
+                Vec::with_capacity(entries.len());
+            for entry in entries {
+                if entry.status == SyncStatus::Removed {
+                    resolved_entries.push((entry, None));
+                } else {
+                    let resolved = resolve_visual_item(
+                        scene,
+                        meta[&entry.key],
+                        entry.to,
+                        self.pixel_size,
+                        self.mode,
+                    );
+                    let moved = entry.status == SyncStatus::Added
+                        || !bounds_within_tol(entry.from, entry.to, skip_tol);
+                    active_slots.push((entry.key, entry.to, resolved, moved));
+                    resolved_entries.push((entry, Some(resolved)));
+                }
+            }
+            let slot_colors = update_dir_slot_colors(
+                &active_slots,
+                &existing.slot_colors,
+                hue_idx,
+                self.pixel_size,
+            );
+
             let mut laid_tiles = Vec::new();
             let mut laid_children = Vec::new();
 
-            for entry in entries {
+            for (entry, resolved_opt) in resolved_entries {
                 match entry.status {
                     SyncStatus::Removed => {
                         if let SlotKey::Subdir(c) = entry.key
@@ -1373,10 +1479,11 @@ impl LayoutTree {
                                 old_bounds: entry.from,
                                 new_bounds: entry.to,
                                 depth: next_depth,
+                                hue_idx: 0,
                                 collapsing: true,
                             });
-                        } else if let Some(&id) = old_tiles_by_key.get(&entry.key) {
-                            removed_ids.push(id);
+                        } else if let Some(old_tile) = old_tiles_by_key.get(&entry.key) {
+                            removed_ids.push(old_tile.id);
                             let dirty_union = union_rects(entry.from, entry.to);
                             if render::valid(dirty_union) {
                                 raster_dirty_rects.push(dirty_union);
@@ -1384,19 +1491,15 @@ impl LayoutTree {
                         }
                     }
                     SyncStatus::Added => {
-                        match resolve_visual_item(
-                            scene,
-                            meta[&entry.key],
-                            entry.to,
-                            self.pixel_size,
-                            self.mode,
-                        ) {
-                            VisualItem::File(id, color) | VisualItem::FolderTile(id, color) => {
+                        let assigned = slot_colors.get(&entry.key).copied().unwrap_or(0);
+                        match resolved_opt.expect("added entry has resolved item") {
+                            VisualItem::File(id, _) => {
                                 laid_tiles.push(LaidOutTile {
                                     key: entry.key,
                                     id,
                                     rect: entry.to,
-                                    color,
+                                    color: crate::tile_color(hue_idx, next_depth, Some(assigned)),
+                                    grain: 0,
                                 });
                                 let dirty_union = union_rects(entry.from, entry.to);
                                 if render::valid(dirty_union) {
@@ -1409,53 +1512,57 @@ impl LayoutTree {
                                     upserted_tiles.push(info);
                                 }
                             }
-                            VisualItem::SubdirContainer(child_idx) => {
+                            VisualItem::FolderTile(id, _, grain) => {
+                                laid_tiles.push(LaidOutTile {
+                                    key: entry.key,
+                                    id,
+                                    rect: entry.to,
+                                    color: crate::tile_color(assigned, next_depth, None),
+                                    grain,
+                                });
+                                let dirty_union = union_rects(entry.from, entry.to);
+                                if render::valid(dirty_union) {
+                                    raster_dirty_rects.push(dirty_union);
+                                }
+                                if entry.to.w >= visible_min
+                                    && entry.to.h >= visible_min
+                                    && let Some(info) = scene.tile_info(id, entry.to)
+                                {
+                                    upserted_tiles.push(info);
+                                }
+                            }
+                            VisualItem::SubdirContainer(child_idx, _) => {
                                 laid_children.push((child_idx, entry.to));
                                 queue.push_back(UpdateTask {
                                     dir_idx: child_idx,
                                     old_bounds: entry.from,
                                     new_bounds: entry.to,
                                     depth: next_depth,
+                                    hue_idx: assigned,
                                     collapsing: false,
                                 });
                             }
                         }
                     }
                     SyncStatus::Kept => {
-                        match resolve_visual_item(
-                            scene,
-                            meta[&entry.key],
-                            entry.to,
-                            self.pixel_size,
-                            self.mode,
-                        ) {
-                            VisualItem::File(id, color) | VisualItem::FolderTile(id, color) => {
-                                // Check if a previously expanded SubdirContainer refolded into a FolderTile!
-                                let refolded = matches!(entry.key, SlotKey::Subdir(c) if self.dirs.contains_key(&(c as usize)));
-                                if let SlotKey::Subdir(c) = entry.key
-                                    && refolded
-                                {
-                                    queue.push_back(UpdateTask {
-                                        dir_idx: c as usize,
-                                        old_bounds: entry.from,
-                                        new_bounds: entry.to,
-                                        depth: next_depth,
-                                        collapsing: true,
-                                    });
-                                }
-
+                        let assigned = slot_colors.get(&entry.key).copied().unwrap_or(0);
+                        match resolved_opt.expect("kept entry has resolved item") {
+                            VisualItem::File(id, _) => {
+                                let new_color =
+                                    crate::tile_color(hue_idx, next_depth, Some(assigned));
+                                let appearance_changed = old_tiles_by_key
+                                    .get(&entry.key)
+                                    .is_none_or(|old| old.color != new_color || old.grain != 0);
                                 laid_tiles.push(LaidOutTile {
                                     key: entry.key,
                                     id,
                                     rect: entry.to,
-                                    color,
+                                    color: new_color,
+                                    grain: 0,
                                 });
                                 let moved = !bounds_within_tol(entry.from, entry.to, skip_tol);
-                                let tile_dirty = refolded
-                                    || moved
-                                    || matches!(entry.key, SlotKey::Subdir(c) if dirty_set.contains(&(c as usize)))
-                                    || is_dirty;
-                                if moved || refolded {
+                                let tile_dirty = moved || hue_changed || appearance_changed || is_dirty;
+                                if moved || appearance_changed {
                                     let dirty_union = union_rects(entry.from, entry.to);
                                     if render::valid(dirty_union) {
                                         raster_dirty_rects.push(dirty_union);
@@ -1469,12 +1576,60 @@ impl LayoutTree {
                                     upserted_tiles.push(info);
                                 }
                             }
-                            VisualItem::SubdirContainer(child_idx) => {
+                            VisualItem::FolderTile(id, _, grain) => {
+                                // Check if a previously expanded SubdirContainer refolded into a FolderTile!
+                                let refolded = matches!(entry.key, SlotKey::Subdir(c) if self.dirs.contains_key(&(c as usize)));
+                                if let SlotKey::Subdir(c) = entry.key
+                                    && refolded
+                                {
+                                    queue.push_back(UpdateTask {
+                                        dir_idx: c as usize,
+                                        old_bounds: entry.from,
+                                        new_bounds: entry.to,
+                                        depth: next_depth,
+                                        hue_idx: 0,
+                                        collapsing: true,
+                                    });
+                                }
+
+                                let new_color = crate::tile_color(assigned, next_depth, None);
+                                let appearance_changed = old_tiles_by_key
+                                    .get(&entry.key)
+                                    .is_none_or(|old| old.color != new_color || old.grain != grain);
+                                laid_tiles.push(LaidOutTile {
+                                    key: entry.key,
+                                    id,
+                                    rect: entry.to,
+                                    color: new_color,
+                                    grain,
+                                });
+                                let moved = !bounds_within_tol(entry.from, entry.to, skip_tol);
+                                let tile_dirty = refolded
+                                    || moved
+                                    || appearance_changed
+                                    || matches!(entry.key, SlotKey::Subdir(c) if dirty_set.contains(&(c as usize)))
+                                    || is_dirty;
+                                if moved || refolded || appearance_changed {
+                                    let dirty_union = union_rects(entry.from, entry.to);
+                                    if render::valid(dirty_union) {
+                                        raster_dirty_rects.push(dirty_union);
+                                    }
+                                }
+                                if tile_dirty
+                                    && entry.to.w >= visible_min
+                                    && entry.to.h >= visible_min
+                                    && let Some(info) = scene.tile_info(id, entry.to)
+                                {
+                                    upserted_tiles.push(info);
+                                }
+                            }
+                            VisualItem::SubdirContainer(child_idx, _) => {
                                 // Check if a previously collapsed FolderTile unfolded into a SubdirContainer!
                                 let unfolded = !self.dirs.contains_key(&child_idx);
-                                if unfolded && let Some(&old_id) = old_tiles_by_key.get(&entry.key)
+                                if unfolded
+                                    && let Some(old_tile) = old_tiles_by_key.get(&entry.key)
                                 {
-                                    removed_ids.push(old_id);
+                                    removed_ids.push(old_tile.id);
                                 }
                                 laid_children.push((child_idx, entry.to));
                                 queue.push_back(UpdateTask {
@@ -1482,6 +1637,7 @@ impl LayoutTree {
                                     old_bounds: entry.from,
                                     new_bounds: entry.to,
                                     depth: next_depth,
+                                    hue_idx: assigned,
                                     collapsing: false,
                                 });
                             }
@@ -1493,6 +1649,8 @@ impl LayoutTree {
             existing.bounds = new_bounds;
             existing.platform = platform;
             existing.depth = depth;
+            existing.hue_idx = hue_idx;
+            existing.slot_colors = slot_colors;
             existing.tiles = laid_tiles;
             existing.children = laid_children;
             self.dirs.insert(dir_idx, existing_opt.unwrap());
@@ -1543,6 +1701,7 @@ impl LayoutTree {
                         id: t.id.0,
                         rect: t.rect,
                         color: t.color,
+                        grain: t.grain,
                     });
                 }
             }
@@ -1666,6 +1825,16 @@ fn is_subpixel_container(rect: Rect, pixel_size: f32) -> bool {
 }
 
 #[inline]
+fn folder_grain_level(file_count: usize) -> u8 {
+    match file_count {
+        0..=1 => 0,
+        2..=15 => 1,
+        16..=150 => 2,
+        _ => 3,
+    }
+}
+
+#[inline]
 fn resolve_visual_item(
     scene: &SceneTree,
     item: VisualItem,
@@ -1674,11 +1843,15 @@ fn resolve_visual_item(
     mode: LayoutMode,
 ) -> VisualItem {
     if mode == LayoutMode::Size
-        && let VisualItem::SubdirContainer(child_idx) = item
+        && let VisualItem::SubdirContainer(child_idx, _) = item
         && is_subpixel_container(rect, pixel_size)
         && let Some(c) = scene.dirs.get(child_idx).and_then(|d| d.as_ref())
     {
-        return VisualItem::FolderTile(c.id, c.color);
+        return VisualItem::FolderTile(
+            c.id,
+            c.preferred_color,
+            folder_grain_level(c.total_files),
+        );
     }
     item
 }
@@ -1701,7 +1874,11 @@ fn collect_dir_items(
         };
         return vec![(
             SlotKey::SelfFiles,
-            VisualItem::FolderTile(dir.id, dir.color),
+            VisualItem::FolderTile(
+                dir.id,
+                dir.preferred_color,
+                folder_grain_level(dir.total_files),
+            ),
             weight,
         )];
     }
@@ -1712,11 +1889,8 @@ fn collect_dir_items(
     };
     let mut items = Vec::with_capacity(direct_files.len() + dir.subdirs.len());
     items.extend(direct_files.iter().map(|f| {
-        (
-            SlotKey::File(f.id),
-            VisualItem::File(f.id, dir.color),
-            f.size.max(1),
-        )
+        let pref = ((f.id.0.wrapping_mul(0x9e37_79b1) >> 24) as usize % crate::PALETTE_LEN) as u8;
+        (SlotKey::File(f.id), VisualItem::File(f.id, pref), f.size.max(1))
     }));
     for &child in &dir.subdirs {
         let Some(c) = scene.dirs[child].as_ref() else {
@@ -1731,9 +1905,13 @@ fn collect_dir_items(
             continue;
         }
         let item = if c.is_leaf {
-            VisualItem::FolderTile(c.id, c.color)
+            VisualItem::FolderTile(
+                c.id,
+                c.preferred_color,
+                folder_grain_level(c.total_files),
+            )
         } else {
-            VisualItem::SubdirContainer(child)
+            VisualItem::SubdirContainer(child, c.preferred_color)
         };
         items.push((SlotKey::Subdir(child as u32), item, weight));
     }
@@ -1751,7 +1929,7 @@ fn compute_platform(
     let below_root = dir_idx != 0;
     let container_count = items
         .iter()
-        .filter(|(_, it, _)| matches!(it, VisualItem::SubdirContainer(_)))
+        .filter(|(_, it, _)| matches!(it, VisualItem::SubdirContainer(_, _)))
         .count();
     let tile_count = items.len() - container_count;
     let unary = container_count == 1 && tile_count == 0;
@@ -1765,6 +1943,526 @@ fn compute_platform(
         0
     };
     (platform, content, next_depth)
+}
+
+const MAX_COLORED_SIBLINGS: usize = 512;
+
+fn item_pref_color(item: VisualItem) -> u8 {
+    match item {
+        VisualItem::File(_, pref)
+        | VisualItem::FolderTile(_, pref, _)
+        | VisualItem::SubdirContainer(_, pref) => pref % crate::PALETTE_LEN as u8,
+    }
+}
+
+/// Build the undirected shared-edge adjacency graph of axis-aligned rectangles
+/// in O(n log n + E) time using sorted boundary binary search.
+fn build_rect_adjacency(rects: &[Rect], eps: f32) -> Vec<Vec<usize>> {
+    let n = rects.len();
+    let mut adj = vec![Vec::new(); n];
+    if n <= 1 {
+        return adj;
+    }
+
+    let mut by_x: Vec<usize> = (0..n).collect();
+    by_x.sort_unstable_by(|&a, &b| rects[a].x.total_cmp(&rects[b].x));
+    for i in 0..n {
+        let ri = rects[i];
+        let right_i = ri.x + ri.w;
+        let lo = by_x.partition_point(|&j| rects[j].x < right_i - eps);
+        for &j in &by_x[lo..] {
+            let rj = rects[j];
+            if rj.x > right_i + eps {
+                break;
+            }
+            if i == j {
+                continue;
+            }
+            let overlap_y = (ri.y + ri.h).min(rj.y + rj.h) - ri.y.max(rj.y);
+            if overlap_y > eps {
+                if !adj[i].contains(&j) {
+                    adj[i].push(j);
+                }
+                if !adj[j].contains(&i) {
+                    adj[j].push(i);
+                }
+            }
+        }
+    }
+
+    let mut by_y: Vec<usize> = (0..n).collect();
+    by_y.sort_unstable_by(|&a, &b| rects[a].y.total_cmp(&rects[b].y));
+    for i in 0..n {
+        let ri = rects[i];
+        let bottom_i = ri.y + ri.h;
+        let lo = by_y.partition_point(|&j| rects[j].y < bottom_i - eps);
+        for &j in &by_y[lo..] {
+            let rj = rects[j];
+            if rj.y > bottom_i + eps {
+                break;
+            }
+            if i == j {
+                continue;
+            }
+            let overlap_x = (ri.x + ri.w).min(rj.x + rj.w) - ri.x.max(rj.x);
+            if overlap_x > eps {
+                if !adj[i].contains(&j) {
+                    adj[i].push(j);
+                }
+                if !adj[j].contains(&i) {
+                    adj[j].push(i);
+                }
+            }
+        }
+    }
+    adj
+}
+
+/// Try Kempe-chain swap around `v` to free one color in `0..4` without altering
+/// pinned vertices or creating any new edge conflict.
+fn try_kempe_free(
+    v: usize,
+    adj: &[Vec<usize>],
+    colors: &mut [Option<u8>],
+    pinned: &[bool],
+) -> Option<u8> {
+    let n = adj.len();
+    for a in 0u8..4 {
+        for b in 0u8..4 {
+            if a == b {
+                continue;
+            }
+            let mut visited = vec![false; n];
+            let mut component = Vec::new();
+            let mut queue = VecDeque::new();
+            let mut blocked = false;
+            for &nb in &adj[v] {
+                if colors[nb] == Some(a) {
+                    if pinned[nb] {
+                        blocked = true;
+                        break;
+                    }
+                    if !visited[nb] {
+                        visited[nb] = true;
+                        queue.push_back(nb);
+                    }
+                }
+            }
+            if blocked || queue.is_empty() {
+                continue;
+            }
+            while let Some(u) = queue.pop_front() {
+                component.push(u);
+                for &w in &adj[u] {
+                    if w == v {
+                        continue;
+                    }
+                    if colors[w] == Some(a) || colors[w] == Some(b) {
+                        if pinned[w] {
+                            blocked = true;
+                            break;
+                        }
+                        if colors[w] == Some(b) && adj[v].contains(&w) {
+                            blocked = true;
+                            break;
+                        }
+                        if !visited[w] {
+                            visited[w] = true;
+                            queue.push_back(w);
+                        }
+                    }
+                }
+                if blocked {
+                    break;
+                }
+            }
+            if !blocked {
+                for u in component {
+                    colors[u] = match colors[u] {
+                        Some(c) if c == a => Some(b),
+                        Some(c) if c == b => Some(a),
+                        other => other,
+                    };
+                }
+                return Some(a);
+            }
+        }
+    }
+    None
+}
+
+/// DSATUR + Kempe-chain 4-coloring for a directory's planar sibling graph.
+fn four_color_graph(
+    adj: &[Vec<usize>],
+    pref: &[u8],
+    pinned_colors: &[Option<u8>],
+    areas: &[f32],
+) -> Vec<u8> {
+    let n = adj.len();
+    let mut colors: Vec<Option<u8>> = pinned_colors.to_vec();
+    let pinned: Vec<bool> = pinned_colors.iter().map(Option::is_some).collect();
+    let mut uncolored = colors.iter().filter(|c| c.is_none()).count();
+
+    while uncolored > 0 {
+        let mut best: Option<(usize, u32, usize, f32)> = None;
+        for v in 0..n {
+            if colors[v].is_some() {
+                continue;
+            }
+            let mut used_mask = 0u8;
+            for &nb in &adj[v] {
+                if let Some(c) = colors[nb] {
+                    used_mask |= 1u8 << c;
+                }
+            }
+            let sat = used_mask.count_ones();
+            let deg = adj[v].len();
+            let area = areas[v];
+            let better = match best {
+                None => true,
+                Some((_, b_sat, b_deg, b_area)) => {
+                    sat > b_sat
+                        || (sat == b_sat
+                            && (deg > b_deg || (deg == b_deg && area > b_area)))
+                }
+            };
+            if better {
+                best = Some((v, sat, deg, area));
+            }
+        }
+        let Some((v, _, _, _)) = best else {
+            break;
+        };
+        let mut used_mask = 0u8;
+        let mut counts = [0u32; 4];
+        for &nb in &adj[v] {
+            if let Some(c) = colors[nb] {
+                used_mask |= 1u8 << c;
+                counts[c as usize] += 1;
+            }
+        }
+        let p = pref[v] % 4;
+        let chosen = (0u8..4)
+            .map(|offset| (p + offset) % 4)
+            .find(|&c| (used_mask & (1u8 << c)) == 0)
+            .or_else(|| try_kempe_free(v, adj, &mut colors, &pinned))
+            .unwrap_or_else(|| {
+                (0u8..4)
+                    .map(|offset| (p + offset) % 4)
+                    .min_by_key(|&c| counts[c as usize])
+                    .unwrap_or(p)
+            });
+        colors[v] = Some(chosen);
+        uncolored -= 1;
+    }
+
+    colors
+        .into_iter()
+        .enumerate()
+        .map(|(i, c)| c.unwrap_or(pref[i] % 4))
+        .collect()
+}
+
+/// Pick the visible sibling indices (capped at `MAX_COLORED_SIBLINGS` largest
+/// by area) that participate in exact adjacency coloring.
+fn select_visible_indices(rects: &[Rect], pixel_size: f32) -> Vec<usize> {
+    let min_side = pixel_size * 0.5;
+    let mut visible: Vec<usize> = rects
+        .iter()
+        .enumerate()
+        .filter(|&(_, r)| r.w >= min_side && r.h >= min_side)
+        .map(|(i, _)| i)
+        .collect();
+    if visible.len() > MAX_COLORED_SIBLINGS {
+        visible.sort_unstable_by(|&a, &b| {
+            (rects[b].w * rects[b].h).total_cmp(&(rects[a].w * rects[a].h))
+        });
+        visible.truncate(MAX_COLORED_SIBLINGS);
+        visible.sort_unstable();
+    }
+    visible
+}
+
+/// Offline per-directory 4-coloring:
+/// - Subfolders (`FolderTile` / `SubdirContainer`) get 4-colored hues avoiding
+///   adjacent siblings and any touching direct file's parent hue.
+/// - Direct `File` siblings share the parent hue and get 4-colored luminance
+///   steps among themselves so adjacent sibling files stay distinct.
+fn color_dir_slots(
+    slots: &[(SlotKey, Rect, VisualItem)],
+    dir_hue: u8,
+    pixel_size: f32,
+) -> HashMap<SlotKey, u8> {
+    let mut out = HashMap::with_capacity(slots.len());
+    for &(key, _, item) in slots {
+        out.insert(key, item_pref_color(item));
+    }
+    if slots.len() <= 1 {
+        return out;
+    }
+
+    let all_rects: Vec<Rect> = slots.iter().map(|&(_, r, _)| r).collect();
+    let visible = select_visible_indices(&all_rects, pixel_size);
+    if visible.len() <= 1 {
+        return out;
+    }
+
+    let vis_rects: Vec<Rect> = visible.iter().map(|&i| all_rects[i]).collect();
+    let eps = (pixel_size * 0.25).max(1e-3);
+    let full_adj = build_rect_adjacency(&vis_rects, eps);
+
+    // Pass 1: Folder / subdir hues (direct files pinned to `dir_hue`; file-file
+    // edges omitted so files don't conflict with each other in hue space).
+    let is_file: Vec<bool> = visible
+        .iter()
+        .map(|&i| matches!(slots[i].2, VisualItem::File(_, _)))
+        .collect();
+    let has_non_file = is_file.iter().any(|&f| !f);
+    if has_non_file {
+        let mut folder_adj = vec![Vec::new(); visible.len()];
+        for u in 0..visible.len() {
+            for &v in &full_adj[u] {
+                if !is_file[u] || !is_file[v] {
+                    folder_adj[u].push(v);
+                }
+            }
+        }
+        let pref: Vec<u8> = visible
+            .iter()
+            .map(|&i| item_pref_color(slots[i].2))
+            .collect();
+        let pinned: Vec<Option<u8>> = is_file
+            .iter()
+            .map(|&f| f.then_some(dir_hue % 4))
+            .collect();
+        let areas: Vec<f32> = vis_rects.iter().map(|r| r.w * r.h).collect();
+        let assigned = four_color_graph(&folder_adj, &pref, &pinned, &areas);
+        for (local_i, &orig_i) in visible.iter().enumerate() {
+            if !is_file[local_i] {
+                out.insert(slots[orig_i].0, assigned[local_i]);
+            }
+        }
+    }
+
+    // Pass 2: Direct file luminance variants (0..4) among touching sibling files.
+    let file_locals: Vec<usize> = (0..visible.len()).filter(|&i| is_file[i]).collect();
+    if file_locals.len() >= 2 {
+        let mut local_to_file = vec![usize::MAX; visible.len()];
+        for (fi, &li) in file_locals.iter().enumerate() {
+            local_to_file[li] = fi;
+        }
+        let mut file_adj = vec![Vec::new(); file_locals.len()];
+        for (fi, &li) in file_locals.iter().enumerate() {
+            for &nb in &full_adj[li] {
+                let fj = local_to_file[nb];
+                if fj != usize::MAX {
+                    file_adj[fi].push(fj);
+                }
+            }
+        }
+        let pref: Vec<u8> = file_locals
+            .iter()
+            .map(|&li| item_pref_color(slots[visible[li]].2))
+            .collect();
+        let pinned = vec![None; file_locals.len()];
+        let areas: Vec<f32> = file_locals
+            .iter()
+            .map(|&li| vis_rects[li].w * vis_rects[li].h)
+            .collect();
+        let assigned = four_color_graph(&file_adj, &pref, &pinned, &areas);
+        for (fi, &li) in file_locals.iter().enumerate() {
+            out.insert(slots[visible[li]].0, assigned[fi]);
+        }
+    }
+
+    out
+}
+
+/// Online incremental coloring with a strict 1-hop repair cap (zero cascades):
+/// surviving slots keep their previous colors unless a newly added or moved
+/// slot collides and can be resolved locally in at most 1 neighbor hop.
+fn repair_subset_colors(
+    adj: &[Vec<usize>],
+    pref: &[u8],
+    pinned: &[bool],
+    existing_known: &[bool],
+    moved: &[bool],
+    colors: &mut [u8],
+) {
+    let n = adj.len();
+    let mut swapped = vec![false; n];
+    for v in 0..n {
+        if pinned[v] {
+            continue;
+        }
+        let needs_pick = !existing_known[v]
+            || (moved[v] && adj[v].iter().any(|&nb| colors[nb] == colors[v]));
+        if !needs_pick {
+            continue;
+        }
+        let mut used_mask = 0u8;
+        let mut counts = [0u32; 4];
+        for &nb in &adj[v] {
+            let c = colors[nb] % 4;
+            used_mask |= 1u8 << c;
+            counts[c as usize] += 1;
+        }
+        let p = pref[v] % 4;
+        if let Some(free) = (0u8..4)
+            .map(|offset| (p + offset) % 4)
+            .find(|&c| (used_mask & (1u8 << c)) == 0)
+        {
+            colors[v] = free;
+            continue;
+        }
+        // Bounded 1-hop local swap: recolor at most one unpinned neighbor `nb`
+        // if `nb` has a free color unused by its own neighbors.
+        let mut resolved = false;
+        for &nb in &adj[v] {
+            if pinned[nb] || swapped[nb] {
+                continue;
+            }
+            let nb_old = colors[nb] % 4;
+            // Only useful if `nb` is the sole neighbor of `v` with color `nb_old`.
+            if counts[nb_old as usize] != 1 {
+                continue;
+            }
+            let mut nb_used = 0u8;
+            for &w in &adj[nb] {
+                if w != v {
+                    nb_used |= 1u8 << (colors[w] % 4);
+                }
+            }
+            let nb_pref = pref[nb] % 4;
+            if let Some(nb_alt) = (0u8..4)
+                .map(|offset| (nb_pref + offset) % 4)
+                .find(|&c| c != nb_old && (nb_used & (1u8 << c)) == 0)
+            {
+                colors[nb] = nb_alt;
+                colors[v] = nb_old;
+                swapped[nb] = true;
+                resolved = true;
+                break;
+            }
+        }
+        if !resolved && !existing_known[v] {
+            colors[v] = (0u8..4)
+                .map(|offset| (p + offset) % 4)
+                .min_by_key(|&c| counts[c as usize])
+                .unwrap_or(p);
+        }
+    }
+}
+
+fn update_dir_slot_colors(
+    slots: &[(SlotKey, Rect, VisualItem, bool)],
+    existing_colors: &HashMap<SlotKey, u8>,
+    dir_hue: u8,
+    pixel_size: f32,
+) -> HashMap<SlotKey, u8> {
+    let mut out = HashMap::with_capacity(slots.len());
+    for &(key, _, item, _) in slots {
+        let initial = existing_colors
+            .get(&key)
+            .copied()
+            .unwrap_or_else(|| item_pref_color(item));
+        out.insert(key, initial % 4);
+    }
+    if slots.len() <= 1 {
+        return out;
+    }
+
+    let all_rects: Vec<Rect> = slots.iter().map(|&(_, r, _, _)| r).collect();
+    let visible = select_visible_indices(&all_rects, pixel_size);
+    if visible.len() <= 1 {
+        return out;
+    }
+
+    let vis_rects: Vec<Rect> = visible.iter().map(|&i| all_rects[i]).collect();
+    let eps = (pixel_size * 0.25).max(1e-3);
+    let full_adj = build_rect_adjacency(&vis_rects, eps);
+
+    let is_file: Vec<bool> = visible
+        .iter()
+        .map(|&i| matches!(slots[i].2, VisualItem::File(_, _)))
+        .collect();
+    let has_non_file = is_file.iter().any(|&f| !f);
+    if has_non_file {
+        let mut folder_adj = vec![Vec::new(); visible.len()];
+        for u in 0..visible.len() {
+            for &v in &full_adj[u] {
+                if !is_file[u] || !is_file[v] {
+                    folder_adj[u].push(v);
+                }
+            }
+        }
+        let pref: Vec<u8> = visible
+            .iter()
+            .map(|&i| item_pref_color(slots[i].2))
+            .collect();
+        let existing_known: Vec<bool> = visible
+            .iter()
+            .map(|&i| existing_colors.contains_key(&slots[i].0))
+            .collect();
+        let moved: Vec<bool> = visible.iter().map(|&i| slots[i].3).collect();
+        let mut colors: Vec<u8> = visible
+            .iter()
+            .enumerate()
+            .map(|(li, &i)| {
+                if is_file[li] {
+                    dir_hue % 4
+                } else {
+                    out[&slots[i].0]
+                }
+            })
+            .collect();
+        repair_subset_colors(&folder_adj, &pref, &is_file, &existing_known, &moved, &mut colors);
+        for (li, &orig_i) in visible.iter().enumerate() {
+            if !is_file[li] {
+                out.insert(slots[orig_i].0, colors[li]);
+            }
+        }
+    }
+
+    let file_locals: Vec<usize> = (0..visible.len()).filter(|&i| is_file[i]).collect();
+    if file_locals.len() >= 2 {
+        let mut local_to_file = vec![usize::MAX; visible.len()];
+        for (fi, &li) in file_locals.iter().enumerate() {
+            local_to_file[li] = fi;
+        }
+        let mut file_adj = vec![Vec::new(); file_locals.len()];
+        for (fi, &li) in file_locals.iter().enumerate() {
+            for &nb in &full_adj[li] {
+                let fj = local_to_file[nb];
+                if fj != usize::MAX {
+                    file_adj[fi].push(fj);
+                }
+            }
+        }
+        let pref: Vec<u8> = file_locals
+            .iter()
+            .map(|&li| item_pref_color(slots[visible[li]].2))
+            .collect();
+        let pinned = vec![false; file_locals.len()];
+        let existing_known: Vec<bool> = file_locals
+            .iter()
+            .map(|&li| existing_colors.contains_key(&slots[visible[li]].0))
+            .collect();
+        let moved: Vec<bool> = file_locals
+            .iter()
+            .map(|&li| slots[visible[li]].3)
+            .collect();
+        let mut colors: Vec<u8> = file_locals
+            .iter()
+            .map(|&li| out[&slots[visible[li]].0])
+            .collect();
+        repair_subset_colors(&file_adj, &pref, &pinned, &existing_known, &moved, &mut colors);
+        for (fi, &li) in file_locals.iter().enumerate() {
+            out.insert(slots[visible[li]].0, colors[fi]);
+        }
+    }
+
+    out
 }
 
 fn layout_content(bounds: Rect, platform: Option<Platform>, mode: LayoutMode) -> Rect {
@@ -2586,5 +3284,154 @@ mod tests {
                 .values()
                 .any(|t| t.path == Path::new("/disk/tiny/sub2"))
         );
+    }
+
+    #[test]
+    fn four_coloring_separates_odd_wheel_and_adjacent_siblings() {
+        // Classic 6-rectangle guillotine odd wheel (W5): chromatic number = 4.
+        let rects = [
+            Rect { x: 0.0, y: 0.0, w: 400.0, h: 100.0 },   // T
+            Rect { x: 0.0, y: 100.0, w: 100.0, h: 200.0 }, // L
+            Rect { x: 100.0, y: 100.0, w: 200.0, h: 100.0 }, // M (center)
+            Rect { x: 100.0, y: 200.0, w: 200.0, h: 100.0 }, // B
+            Rect { x: 300.0, y: 100.0, w: 100.0, h: 50.0 },  // R1
+            Rect { x: 300.0, y: 150.0, w: 100.0, h: 150.0 }, // R2
+        ];
+        let adj = build_rect_adjacency(&rects, 0.25);
+        assert_eq!(adj[2].len(), 5, "center M must touch all 5 ring tiles");
+        let pref = [0u8; 6]; // adversarial: every tile prefers color 0
+        let pinned = [None; 6];
+        let areas: Vec<f32> = rects.iter().map(|r| r.w * r.h).collect();
+        let colors = four_color_graph(&adj, &pref, &pinned, &areas);
+        for (u, neighbors) in adj.iter().enumerate() {
+            assert!(colors[u] < 4);
+            for &v in neighbors {
+                assert_ne!(colors[u], colors[v], "adjacent tiles {u} and {v} collided");
+            }
+        }
+
+        // Real LayoutTree with 24 sibling leaf folders: zero adjacent color collisions.
+        let paths: Vec<String> = (0..24).map(|i| format!("/disk/dir_{i:02}/blob.bin")).collect();
+        let specs: Vec<(&str, u64, bool)> = paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.as_str(), 10_000 + ((i as u64 * 7_919) % 30_000), true))
+            .collect();
+        let scene = SceneTree::from_scan(make_scan(&specs));
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 1200.0,
+            h: 800.0,
+        };
+        let token = AtomicU64::new(1);
+        let layout = LayoutTree::build(&scene, bounds, 1.0, LayoutMode::Size, &token, 1).unwrap();
+        let root_tiles = &layout.dirs[&0].tiles;
+        assert_eq!(root_tiles.len(), 24);
+        let tile_rects: Vec<Rect> = root_tiles.iter().map(|t| t.rect).collect();
+        let tile_adj = build_rect_adjacency(&tile_rects, 0.25);
+        for (u, neighbors) in tile_adj.iter().enumerate() {
+            for &v in neighbors {
+                assert_ne!(
+                    root_tiles[u].color, root_tiles[v].color,
+                    "adjacent sibling folders {u} and {v} shared color {:?}",
+                    root_tiles[u].color
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_color_update_stays_local_and_pixel_exact() {
+        let paths: Vec<String> = (0..12).map(|i| format!("/disk/d{i:02}/f.bin")).collect();
+        let specs: Vec<(&str, u64, bool)> = paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.as_str(), 50_000 + i as u64 * 5_000, true))
+            .collect();
+        let mut scene = SceneTree::from_scan(make_scan(&specs));
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 480.0,
+            h: 320.0,
+        };
+        let size = [480, 320];
+        let token = AtomicU64::new(1);
+        let mut layout =
+            LayoutTree::build(&scene, bounds, 1.0, LayoutMode::Size, &token, 1).unwrap();
+        let before_colors = layout.dirs[&0].slot_colors.clone();
+        let mut canvas = layout.raster_full(size, &token, 1).unwrap().cpu_image().clone();
+
+        // Remove one folder and apply incremental dirty patches.
+        let dirty = scene.remove_directory(Path::new("/disk/d05"), FileIdentity::default());
+        let diff = layout.apply_dirty(&scene, &dirty, 1.0, &token, 1).unwrap();
+        let patches = layout
+            .raster_dirty(&diff.dirty_rects, size, &token, 1)
+            .unwrap();
+        for patch in &patches {
+            let img = patch.cpu_image();
+            for y in 0..patch.size[1] {
+                for x in 0..patch.size[0] {
+                    canvas.pixels[(patch.origin[1] + y) * size[0] + (patch.origin[0] + x)] =
+                        img.pixels[y * patch.size[0] + x];
+                }
+            }
+        }
+
+        // Most surviving folders must keep their exact prior color (no cascading recolor).
+        let after_colors = &layout.dirs[&0].slot_colors;
+        let unchanged = after_colors
+            .iter()
+            .filter(|(k, v)| before_colors.get(*k) == Some(*v))
+            .count();
+        assert!(
+            unchanged >= after_colors.len().saturating_sub(2),
+            "expected bounded local color stability: {unchanged}/{} kept",
+            after_colors.len()
+        );
+
+        // Incremental pixel patches must match a fresh full raster of the same layout bit-for-bit.
+        let expected = layout.raster_full(size, &token, 1).unwrap();
+        assert_eq!(canvas.pixels, expected.cpu_image().pixels);
+    }
+
+    #[test]
+    fn dense_folder_tiles_get_grain_while_single_files_stay_smooth() {
+        let mut paths = vec![
+            ("/disk/single/huge.iso".to_string(), 500_000u64, true),
+            ("/disk/direct.bin".to_string(), 300_000u64, false),
+        ];
+        for i in 0..25 {
+            paths.push((format!("/disk/many/f_{i:02}.txt"), 10_000, true));
+        }
+        let specs: Vec<(&str, u64, bool)> = paths
+            .iter()
+            .map(|(p, sz, leaf)| (p.as_str(), *sz, *leaf))
+            .collect();
+        let scene = SceneTree::from_scan(make_scan(&specs));
+        let bounds = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 600.0,
+            h: 400.0,
+        };
+        let token = AtomicU64::new(1);
+        let layout = LayoutTree::build(&scene, bounds, 1.0, LayoutMode::Size, &token, 1).unwrap();
+        let single_id = scene.dirs[scene.dir_by_path[Path::new("/disk/single")]]
+            .as_ref()
+            .unwrap()
+            .id;
+        let many_id = scene.dirs[scene.dir_by_path[Path::new("/disk/many")]]
+            .as_ref()
+            .unwrap()
+            .id;
+        let direct_id = scene.dirs[0].as_ref().unwrap().files[0].id;
+
+        let (entries, _) = layout.collect_region(bounds);
+        let grain_of = |id: NodeId| entries.iter().find(|e| e.id == id.0).unwrap().grain;
+        assert_eq!(grain_of(direct_id), 0, "single direct file must be smooth");
+        assert_eq!(grain_of(single_id), 0, "1-file leaf folder must be smooth");
+        assert!(grain_of(many_id) >= 2, "25-file leaf folder must carry grain");
     }
 }

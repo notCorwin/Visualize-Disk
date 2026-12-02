@@ -26,9 +26,15 @@ const BEVEL_WIDTH: f32 = 3.0;
 const LAYER_HEIGHT: f32 = 4.0;
 pub const LIGHT_REACH: f32 = 6.0;
 const DECORATION_DECAY: f32 = 0.9;
-const FILE_SHADE_LIGHT: f64 = 1.20;
-const FILE_SHADE_X: f64 = 0.18;
-const FILE_SHADE_Y: f64 = 0.12;
+const FILE_SHADE_LIGHT: f64 = 1.12;
+const FILE_SHADE_X: f64 = 0.12;
+const FILE_SHADE_Y: f64 = 0.10;
+const TILE_BEVEL_LIGHT: f32 = 1.07;
+const TILE_BEVEL_SHADOW: f32 = 0.78;
+const EDGE_LEFT: u8 = 1;
+const EDGE_TOP: u8 = 2;
+const EDGE_RIGHT: u8 = 4;
+const EDGE_BOTTOM: u8 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Platform {
@@ -317,9 +323,9 @@ fn illuminate(color: Color32, field: &HeightField, x: f32, y: f32) -> Color32 {
         (field.sample(x + NORMAL_STEP, y) - field.sample(x - NORMAL_STEP, y)) / (2.0 * NORMAL_STEP);
     let gy =
         (field.sample(x, y + NORMAL_STEP) - field.sample(x, y - NORMAL_STEP)) / (2.0 * NORMAL_STEP);
-    let normal = (0.38 * (gx + gy) / (1.0 + (gx * gx + gy * gy).sqrt())).clamp(-0.32, 0.30);
+    let normal = (0.46 * (gx + gy) / (1.0 + (gx * gx + gy * gy).sqrt())).clamp(-0.36, 0.34);
     let occlusion = contact_occlusion(field, x, y);
-    let light = normal - 0.38 * occlusion;
+    let light = normal - 0.48 * occlusion;
     let alpha = color.a();
     let channel = |value: u8| {
         let value = value as f32;
@@ -359,11 +365,31 @@ fn shaded(color: Color32, shade: f32) -> Color32 {
     )
 }
 
+#[inline]
+fn tile_grain_delta(gx: u32, gy: u32, level: u8) -> f32 {
+    if level == 0 {
+        return 0.0;
+    }
+    let mut h = gx.wrapping_mul(0x9e37_79b1) ^ gy.wrapping_mul(0x85eb_ca77);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x2c1b_3c6d);
+    h ^= h >> 12;
+    let centered = ((h >> 24) as f32) * (1.0 / 127.5) - 1.0;
+    let amp = match level {
+        1 => 0.025,
+        2 => 0.042,
+        _ => 0.060,
+    };
+    centered * amp
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct RenderEntry {
     pub id: u32,
     pub rect: Rect,
     pub color: Color32,
+    /// Subtle micro-grain level (0 = smooth single file, 1..=3 = dense folder).
+    pub grain: u8,
 }
 
 #[derive(Clone)]
@@ -592,6 +618,8 @@ struct Draw {
     y0: u16,
     y1: u16,
     color: Color32,
+    grain: u8,
+    edge_flags: u8,
     /// Global shade formula: `base_shade + gx * shade_step[0] + gy * shade_step[1]`.
     /// Independent of patch origin and band boundaries so regional patches are
     /// bit-for-bit identical to a full-frame render.
@@ -716,10 +744,12 @@ pub fn raster_region_for_backend(
     let band_count = patch_h.div_ceil(BAND_ROWS);
     let mut bands: Vec<Vec<Draw>> = (0..band_count).map(|_| Vec::new()).collect();
     let mut primitives = Vec::new();
-    let to_local_x =
-        |world: f32| (((world - view.x) * sx - 0.5).ceil().max(rx0 as f32) as usize).min(rx1) - rx0;
-    let to_local_y =
-        |world: f32| (((world - view.y) * sy - 0.5).ceil().max(ry0 as f32) as usize).min(ry1) - ry0;
+    let to_full_x =
+        |world: f32| (((world - view.x) * sx - 0.5).ceil().max(0.0) as usize).min(full_w);
+    let to_full_y =
+        |world: f32| (((world - view.y) * sy - 0.5).ceil().max(0.0) as usize).min(full_h);
+    let to_local_x = |world: f32| to_full_x(world).clamp(rx0, rx1) - rx0;
+    let to_local_y = |world: f32| to_full_y(world).clamp(ry0, ry1) - ry0;
 
     let mut platform_bands: Vec<Vec<(Platform, [usize; 4])>> =
         (0..band_count).map(|_| Vec::new()).collect();
@@ -772,12 +802,40 @@ pub fn raster_region_for_backend(
         if !valid(r) {
             continue;
         }
-        let lx0 = to_local_x(r.x);
-        let lx1 = to_local_x(r.x + r.w);
-        let ly0 = to_local_y(r.y);
-        let ly1 = to_local_y(r.y + r.h);
+        let full_x0 = to_full_x(r.x);
+        let full_x1 = to_full_x(r.x + r.w);
+        let full_y0 = to_full_y(r.y);
+        let full_y1 = to_full_y(r.y + r.h);
+        let lx0 = full_x0.clamp(rx0, rx1) - rx0;
+        let lx1 = full_x1.clamp(rx0, rx1) - rx0;
+        let ly0 = full_y0.clamp(ry0, ry1) - ry0;
+        let ly1 = full_y1.clamp(ry0, ry1) - ry0;
         if lx1 <= lx0 || ly1 <= ly0 {
             continue;
+        }
+        let tile_w = full_x1.saturating_sub(full_x0);
+        let tile_h = full_y1.saturating_sub(full_y0);
+        let mut edge_flags = 0u8;
+        if tile_w >= 4 && tile_h >= 4 {
+            if rx0 + lx0 == full_x0 {
+                edge_flags |= EDGE_LEFT;
+            }
+            if ry0 + ly0 == full_y0 {
+                edge_flags |= EDGE_TOP;
+            }
+            if rx0 + lx1 == full_x1 {
+                edge_flags |= EDGE_RIGHT;
+            }
+            if ry0 + ly1 == full_y1 {
+                edge_flags |= EDGE_BOTTOM;
+            }
+        } else if tile_w >= 2 && tile_h >= 2 {
+            if rx0 + lx1 == full_x1 {
+                edge_flags |= EDGE_RIGHT;
+            }
+            if ry0 + ly1 == full_y1 {
+                edge_flags |= EDGE_BOTTOM;
+            }
         }
         let u0 = (view.x as f64 - r.x as f64 + 0.5 / sx as f64) / r.w as f64;
         let v0 = (view.y as f64 - r.y as f64 + 0.5 / sy as f64) / r.h as f64;
@@ -789,7 +847,12 @@ pub fn raster_region_for_backend(
         if use_metal {
             primitives.push([
                 [lx0, ly0, lx1, ly1].map(|coordinate| coordinate as u32),
-                [u32::from_le_bytes(entry.color.to_array()), 0, 0, 0],
+                [
+                    u32::from_le_bytes(entry.color.to_array()),
+                    0,
+                    entry.grain as u32,
+                    edge_flags as u32,
+                ],
                 [
                     base_shade.to_bits(),
                     shade_step[0].to_bits(),
@@ -800,13 +863,23 @@ pub fn raster_region_for_backend(
         }
         for band in ly0 / BAND_ROWS..=(ly1 - 1) / BAND_ROWS {
             let band_ly0 = ly0.max(band * BAND_ROWS);
+            let band_ly1 = ly1.min((band + 1) * BAND_ROWS);
+            let mut band_edges = edge_flags;
+            if band_ly0 != ly0 {
+                band_edges &= !EDGE_TOP;
+            }
+            if band_ly1 != ly1 {
+                band_edges &= !EDGE_BOTTOM;
+            }
             bands[band].push(Draw {
                 id: entry.id,
                 x0: lx0 as u16,
                 x1: lx1 as u16,
                 y0: band_ly0 as u16,
-                y1: ly1.min((band + 1) * BAND_ROWS) as u16,
+                y1: band_ly1 as u16,
                 color: entry.color,
+                grain: entry.grain,
+                edge_flags: band_edges,
                 base_shade,
                 shade_step,
             });
@@ -945,13 +1018,29 @@ pub fn raster_region_for_backend(
             let step_x = draw.shade_step[0];
             let gx0 = rx0 + draw.x0 as usize;
             let span = (draw.x1 - draw.x0) as usize;
-            for ly in draw.y0 as usize..draw.y1 as usize {
-                let gy = (ry0 + ly) as f32;
+            let y0 = draw.y0 as usize;
+            let y1 = draw.y1 as usize;
+            let edges = draw.edge_flags;
+            for ly in y0..y1 {
+                let gy_u = ry0 + ly;
+                let gy = gy_u as f32;
                 let start = (ly - band * BAND_ROWS) * patch_w + draw.x0 as usize;
                 let end = start + span;
                 let row_shade = draw.base_shade + gy * draw.shade_step[1];
+                let row_shadow = (edges & EDGE_BOTTOM) != 0 && ly + 1 == y1;
+                let row_light = (edges & EDGE_TOP) != 0 && ly == y0;
                 for (offset, pixel) in px[start..end].iter_mut().enumerate() {
-                    let shade = row_shade + (gx0 + offset) as f32 * step_x;
+                    let gx_u = gx0 + offset;
+                    let mut shade =
+                        row_shade + gx_u as f32 * step_x + tile_grain_delta(gx_u as u32, gy_u as u32, draw.grain);
+                    let is_shadow = row_shadow || ((edges & EDGE_RIGHT) != 0 && offset + 1 == span);
+                    let is_light = row_light || ((edges & EDGE_LEFT) != 0 && offset == 0);
+                    if is_shadow {
+                        shade *= TILE_BEVEL_SHADOW;
+                    } else if is_light {
+                        shade *= TILE_BEVEL_LIGHT;
+                    }
+                    let shade = shade.max(0.0);
                     *pixel = Color32::from_rgba_premultiplied(
                         (cr * shade).round().min(af) as u8,
                         (cg * shade).round().min(af) as u8,
@@ -1150,6 +1239,7 @@ mod tests {
                     h: platform.top.h,
                 },
                 color: Color32::from_rgb(0x53, 0x7c, 0x6e),
+                grain: 2,
             },
             RenderEntry {
                 id: 2,
@@ -1160,6 +1250,7 @@ mod tests {
                     h: platform.top.h,
                 },
                 color: Color32::from_rgb(0xb4, 0x7c, 0x66),
+                grain: 0,
             },
         ];
         let token = AtomicU64::new(1);
@@ -1215,6 +1306,7 @@ mod tests {
                 h: 40.0,
             },
             color: Color32::from_rgb(100, 120, 140),
+            grain: 0,
         };
         let patch = raster_region(
             &[entry],
@@ -1269,6 +1361,7 @@ mod tests {
             id: 1,
             rect: outer.top,
             color: Color32::from_rgb(0x53, 0x7c, 0x6e),
+            grain: 1,
         }];
         let token = AtomicU64::new(1);
         let patch = raster_region(
