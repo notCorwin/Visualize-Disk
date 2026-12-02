@@ -472,6 +472,85 @@ enum WorkerEvent {
     },
 }
 
+struct CachedLayout {
+    tree: scene::LayoutTree,
+    pending_dirty: BTreeSet<usize>,
+    pending_streaming: bool,
+    pending_resize: bool,
+}
+
+#[derive(Default)]
+struct ModeLayouts {
+    active_mode: LayoutMode,
+    size: Option<CachedLayout>,
+    file_count: Option<CachedLayout>,
+}
+
+impl ModeLayouts {
+    fn clear(&mut self) {
+        self.size = None;
+        self.file_count = None;
+    }
+
+    fn slot(&self, mode: LayoutMode) -> &Option<CachedLayout> {
+        match mode {
+            LayoutMode::Size => &self.size,
+            LayoutMode::FileCount => &self.file_count,
+        }
+    }
+
+    fn slot_mut(&mut self, mode: LayoutMode) -> &mut Option<CachedLayout> {
+        match mode {
+            LayoutMode::Size => &mut self.size,
+            LayoutMode::FileCount => &mut self.file_count,
+        }
+    }
+
+    fn other_mode(mode: LayoutMode) -> LayoutMode {
+        match mode {
+            LayoutMode::Size => LayoutMode::FileCount,
+            LayoutMode::FileCount => LayoutMode::Size,
+        }
+    }
+
+    fn active(&self) -> Option<&scene::LayoutTree> {
+        self.slot(self.active_mode).as_ref().map(|c| &c.tree)
+    }
+
+    fn active_mut(&mut self) -> Option<&mut scene::LayoutTree> {
+        self.slot_mut(self.active_mode).as_mut().map(|c| &mut c.tree)
+    }
+
+    fn set_active(&mut self, tree: scene::LayoutTree) {
+        let mode = tree.mode;
+        self.active_mode = mode;
+        *self.slot_mut(mode) = Some(CachedLayout {
+            tree,
+            pending_dirty: BTreeSet::new(),
+            pending_streaming: false,
+            pending_resize: false,
+        });
+    }
+
+    fn mark_inactive_dirty(&mut self, dirty: &[usize], streaming: bool) {
+        if dirty.is_empty() {
+            return;
+        }
+        let other = Self::other_mode(self.active_mode);
+        if let Some(cached) = self.slot_mut(other).as_mut() {
+            cached.pending_dirty.extend(dirty.iter().copied());
+            cached.pending_streaming |= streaming;
+        }
+    }
+
+    fn mark_inactive_resized(&mut self) {
+        let other = Self::other_mode(self.active_mode);
+        if let Some(cached) = self.slot_mut(other).as_mut() {
+            cached.pending_resize = true;
+        }
+    }
+}
+
 struct SceneWorker {
     tx: mpsc::Sender<WorkerCmd>,
     rx: mpsc::Receiver<WorkerEvent>,
@@ -490,7 +569,7 @@ impl SceneWorker {
 
         std::thread::spawn(move || {
             let mut scene_tree: Option<scene::SceneTree> = None;
-            let mut layout_tree: Option<scene::LayoutTree> = None;
+            let mut layouts = ModeLayouts::default();
             let mut physical_size = [1usize, 1usize];
 
             let make_stats = |s: &scene::SceneTree| SceneStats {
@@ -509,26 +588,36 @@ impl SceneWorker {
                 wake();
             };
 
+            let raster_frame =
+                |s: &scene::SceneTree, layout: &scene::LayoutTree, size, generation, new_root| {
+                    let patch = {
+                        let _timer = RenderTimer::start("full-raster-preparation");
+                        layout.raster_full_for_backend(
+                            size,
+                            &worker_token,
+                            generation,
+                            use_metal,
+                        )?
+                    };
+                    let tiles = layout.collect_visible_tiles(s);
+                    Some(WorkerEvent::FullFrame {
+                        generation,
+                        bounds: layout.bounds,
+                        patch,
+                        tiles,
+                        stats: make_stats(s),
+                        new_root,
+                        mode: layout.mode,
+                    })
+                };
+
             let build_frame = |s: &scene::SceneTree, bounds, size, mode, generation, new_root| {
                 let px = render::logical_pixel_size(bounds, size);
                 let layout = {
                     let _timer = RenderTimer::start("full-layout");
                     scene::LayoutTree::build(s, bounds, px, mode, &worker_token, generation)?
                 };
-                let patch = {
-                    let _timer = RenderTimer::start("full-raster-preparation");
-                    layout.raster_full_for_backend(size, &worker_token, generation, use_metal)?
-                };
-                let tiles = layout.collect_visible_tiles(s);
-                let event = WorkerEvent::FullFrame {
-                    generation,
-                    bounds,
-                    patch,
-                    tiles,
-                    stats: make_stats(s),
-                    new_root,
-                    mode,
-                };
+                let event = raster_frame(s, &layout, size, generation, new_root)?;
                 Some((layout, event))
             };
 
@@ -596,21 +685,31 @@ impl SceneWorker {
                         if worker_token.load(Ordering::Relaxed) != generation {
                             continue;
                         }
-                        physical_size = render::capped_size(phys);
+                        let next_size = render::capped_size(phys);
                         let same_root = reconcile
                             && scene_tree.as_ref().is_some_and(|s| s.root == scan.root)
-                            && layout_tree.as_ref().is_some_and(|l| l.bounds == bounds);
+                            && layouts.active().is_some_and(|l| l.bounds == bounds);
                         if same_root {
-                            if let (Some(s), Some(l)) = (scene_tree.as_mut(), layout_tree.as_mut())
+                            if next_size != physical_size {
+                                physical_size = next_size;
+                                layouts.mark_inactive_resized();
+                            }
+                            if let Some(s) = scene_tree.as_mut()
                                 && let Some(dirty) = s.reconcile_scan(scan)
                             {
-                                emit_dirty(s, l, &dirty, generation, physical_size, &evt_tx);
+                                layouts.mark_inactive_dirty(&dirty, false);
+                                if let Some(l) = layouts.active_mut() {
+                                    emit_dirty(s, l, &dirty, generation, physical_size, &evt_tx);
+                                } else {
+                                    emit_idle(generation, &evt_tx);
+                                }
                             } else {
                                 emit_idle(generation, &evt_tx);
                             }
                             continue;
                         }
 
+                        physical_size = next_size;
                         let tree = scene::SceneTree::from_scan(scan);
                         let Some((layout, event)) =
                             build_frame(&tree, bounds, physical_size, mode, generation, true)
@@ -618,7 +717,8 @@ impl SceneWorker {
                             continue;
                         };
                         scene_tree = Some(tree);
-                        layout_tree = Some(layout);
+                        layouts.clear();
+                        layouts.set_active(layout);
                         let _ = evt_tx.send(event);
                         wake();
                     }
@@ -638,7 +738,7 @@ impl SceneWorker {
                             real_root,
                             root_identity,
                         ));
-                        layout_tree = None;
+                        layouts.clear();
                     }
                     WorkerCmd::StreamBatch {
                         generation,
@@ -657,7 +757,7 @@ impl SceneWorker {
                         };
                         let full_physical_size = render::capped_size(phys);
                         let dirty = s.apply_stream_batch(batch);
-                        if layout_tree.is_none() {
+                        if layouts.active().is_none() {
                             if !finished && s.total_files() == 0 {
                                 emit_idle(generation, &evt_tx);
                                 continue;
@@ -672,7 +772,7 @@ impl SceneWorker {
                             else {
                                 continue;
                             };
-                            layout_tree = Some(layout);
+                            layouts.set_active(layout);
                             let _ = evt_tx.send(event);
                             if finished {
                                 let _ = evt_tx.send(WorkerEvent::StreamFinished {
@@ -684,8 +784,12 @@ impl SceneWorker {
                             continue;
                         }
 
-                        if let Some(l) = layout_tree.as_mut() {
-                            let upgrading_to_full = finished && physical_size != full_physical_size;
+                        layouts.mark_inactive_dirty(&dirty, true);
+                        let upgrading_to_full = finished && physical_size != full_physical_size;
+                        if upgrading_to_full {
+                            layouts.mark_inactive_resized();
+                        }
+                        if let Some(l) = layouts.active_mut() {
                             if upgrading_to_full {
                                 physical_size = full_physical_size;
                                 let full_px = render::logical_pixel_size(l.bounds, physical_size);
@@ -780,20 +884,89 @@ impl SceneWorker {
                         if worker_token.load(Ordering::Relaxed) != generation {
                             continue;
                         }
-                        let (Some(s), Some(l)) = (scene_tree.as_ref(), layout_tree.as_ref()) else {
+                        let (Some(s), Some(active_bounds)) =
+                            (scene_tree.as_ref(), layouts.active().map(|l| l.bounds))
+                        else {
                             emit_idle(generation, &evt_tx);
                             continue;
                         };
-                        if l.mode == mode {
+                        if layouts.active_mode == mode {
                             emit_idle(generation, &evt_tx);
                             continue;
                         }
-                        let Some((layout, event)) =
-                            build_frame(s, l.bounds, physical_size, mode, generation, false)
-                        else {
-                            continue;
+                        let event = if layouts.slot(mode).is_some() {
+                            let cached = layouts
+                                .slot_mut(mode)
+                                .as_mut()
+                                .expect("checked cached layout exists");
+                            let target_px =
+                                render::logical_pixel_size(cached.tree.bounds, physical_size);
+                            let mut ok = true;
+                            if !cached.pending_dirty.is_empty() {
+                                let dirty: Vec<usize> =
+                                    cached.pending_dirty.iter().copied().collect();
+                                let applied = if cached.pending_streaming {
+                                    cached.tree.apply_dirty_streaming(
+                                        s,
+                                        &dirty,
+                                        target_px,
+                                        &worker_token,
+                                        generation,
+                                    )
+                                } else {
+                                    cached.tree.apply_dirty(
+                                        s,
+                                        &dirty,
+                                        target_px,
+                                        &worker_token,
+                                        generation,
+                                    )
+                                };
+                                if applied.is_some() {
+                                    cached.pending_dirty.clear();
+                                    cached.pending_streaming = false;
+                                } else {
+                                    ok = false;
+                                }
+                            }
+                            if ok
+                                && (cached.pending_resize
+                                    || (cached.tree.pixel_size - target_px).abs() > f32::EPSILON)
+                            {
+                                if cached
+                                    .tree
+                                    .apply_dirty(s, &[0], target_px, &worker_token, generation)
+                                    .is_some()
+                                {
+                                    cached.pending_resize = false;
+                                } else {
+                                    ok = false;
+                                }
+                            }
+                            if !ok {
+                                continue;
+                            }
+                            let Some(event) =
+                                raster_frame(s, &cached.tree, physical_size, generation, false)
+                            else {
+                                continue;
+                            };
+                            layouts.active_mode = mode;
+                            event
+                        } else {
+                            let Some((layout, event)) = build_frame(
+                                s,
+                                active_bounds,
+                                physical_size,
+                                mode,
+                                generation,
+                                false,
+                            ) else {
+                                continue;
+                            };
+                            layouts.set_active(layout);
+                            event
                         };
-                        layout_tree = Some(layout);
                         let _ = evt_tx.send(event);
                         wake();
                     }
@@ -804,15 +977,22 @@ impl SceneWorker {
                         if worker_token.load(Ordering::Relaxed) != generation {
                             continue;
                         }
-                        let (Some(s), Some(l)) = (scene_tree.as_ref(), layout_tree.as_mut()) else {
+                        let Some(s) = scene_tree.as_ref() else {
                             continue;
                         };
+                        if layouts.active().is_none() {
+                            continue;
+                        }
                         let next_size = render::capped_size(phys);
                         if next_size == physical_size {
                             emit_idle(generation, &evt_tx);
                             continue;
                         }
                         physical_size = next_size;
+                        layouts.mark_inactive_resized();
+                        let Some(l) = layouts.active_mut() else {
+                            continue;
+                        };
                         let next_px = render::logical_pixel_size(l.bounds, physical_size);
                         if l.apply_dirty(s, &[0], next_px, &worker_token, generation)
                             .is_none()
@@ -843,11 +1023,17 @@ impl SceneWorker {
                         if worker_token.load(Ordering::Relaxed) != generation {
                             continue;
                         }
-                        let (Some(s), Some(l)) = (scene_tree.as_mut(), layout_tree.as_mut()) else {
+                        let Some(s) = scene_tree.as_mut() else {
                             continue;
                         };
+                        if layouts.active().is_none() {
+                            continue;
+                        }
                         let dirty = s.remove_file(&path, identity);
-                        emit_dirty(s, l, &dirty, generation, physical_size, &evt_tx);
+                        layouts.mark_inactive_dirty(&dirty, false);
+                        if let Some(l) = layouts.active_mut() {
+                            emit_dirty(s, l, &dirty, generation, physical_size, &evt_tx);
+                        }
                     }
                     WorkerCmd::RemoveDirectory {
                         generation,
@@ -857,19 +1043,28 @@ impl SceneWorker {
                         if worker_token.load(Ordering::Relaxed) != generation {
                             continue;
                         }
-                        let (Some(s), Some(l)) = (scene_tree.as_mut(), layout_tree.as_mut()) else {
+                        let Some(s) = scene_tree.as_mut() else {
                             continue;
                         };
+                        if layouts.active().is_none() {
+                            continue;
+                        }
                         let dirty = s.remove_directory(&path, identity);
-                        emit_dirty(s, l, &dirty, generation, physical_size, &evt_tx);
+                        layouts.mark_inactive_dirty(&dirty, false);
+                        if let Some(l) = layouts.active_mut() {
+                            emit_dirty(s, l, &dirty, generation, physical_size, &evt_tx);
+                        }
                     }
                     WorkerCmd::WatchEvents { generation, events } => {
                         if worker_token.load(Ordering::Relaxed) != generation {
                             continue;
                         }
-                        let (Some(s), Some(l)) = (scene_tree.as_mut(), layout_tree.as_mut()) else {
+                        let Some(s) = scene_tree.as_mut() else {
                             continue;
                         };
+                        if layouts.active().is_none() {
+                            continue;
+                        }
                         if events
                             .iter()
                             .any(|e| matches!(e, watcher::WatchEvent::RootChanged))
@@ -946,7 +1141,10 @@ impl SceneWorker {
                         }
 
                         if worker_token.load(Ordering::Relaxed) == generation {
-                            emit_dirty(s, l, &all_dirty, generation, physical_size, &evt_tx);
+                            layouts.mark_inactive_dirty(&all_dirty, false);
+                            if let Some(l) = layouts.active_mut() {
+                                emit_dirty(s, l, &all_dirty, generation, physical_size, &evt_tx);
+                            }
                         }
                     }
                 }
@@ -3161,5 +3359,236 @@ mod tests {
         if let Some(job) = app.job.take() {
             job.cancel.store(true, Ordering::Relaxed);
         }
+    }
+
+    #[test]
+    fn switching_layout_modes_preserves_streamed_and_edited_layouts() {
+        let ctx = egui::Context::default();
+        configure(&ctx);
+        let mut app = App::default();
+        app.access = permission::Access::Granted;
+        run_frame(
+            &mut app,
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0))),
+                ..Default::default()
+            },
+        );
+
+        let (stream_tx, stream_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        app.job = Some(ScanJob {
+            cancel: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(Mutex::new(scan::ScanProgress::default())),
+            kind: ScanJobKind::Streaming {
+                stream_rx,
+                done_rx,
+                pending_start: None,
+                pending_batch: scan::ScanBatch::default(),
+                stream_started_on_worker: false,
+                finished_received: false,
+                finish_dispatched: false,
+                done_ok: false,
+            },
+        });
+
+        let root = PathBuf::from("/switch-test");
+        let root_id = scan::FileIdentity {
+            device: 1,
+            inode: 1,
+        };
+        stream_tx
+            .send(scan::ScanStreamEvent::Started {
+                root: root.clone(),
+                real_root: root.clone(),
+                root_identity: root_id,
+            })
+            .unwrap();
+
+        let dir_a = root.join("a");
+        let dir_b = root.join("b");
+        let dir_a_id = scan::FileIdentity {
+            device: 1,
+            inode: 2,
+        };
+        let dir_b_id = scan::FileIdentity {
+            device: 1,
+            inode: 3,
+        };
+
+        // Batch 1: smaller folder `a` (1000 B, 2 files) arrives first so streaming
+        // places `a` on the left.
+        stream_tx
+            .send(scan::ScanStreamEvent::Batch(scan::ScanBatch {
+                directories: vec![
+                    scan::DirectoryFact {
+                        path: root.clone(),
+                        identity: root_id,
+                        enumeration_complete: true,
+                        has_subdirectories: true,
+                        excluded: false,
+                    },
+                    scan::DirectoryFact {
+                        path: dir_a.clone(),
+                        identity: dir_a_id,
+                        enumeration_complete: true,
+                        has_subdirectories: false,
+                        excluded: false,
+                    },
+                ],
+                files: vec![
+                    scan::FileEntry {
+                        path: dir_a.join("f1"),
+                        parent: Arc::from(dir_a.as_path()),
+                        size: 500,
+                        identity: scan::FileIdentity {
+                            device: 1,
+                            inode: 10,
+                        },
+                        parent_identity: dir_a_id,
+                        parent_is_leaf: true,
+                        can_trash: true,
+                    },
+                    scan::FileEntry {
+                        path: dir_a.join("f2"),
+                        parent: Arc::from(dir_a.as_path()),
+                        size: 500,
+                        identity: scan::FileIdentity {
+                            device: 1,
+                            inode: 11,
+                        },
+                        parent_identity: dir_a_id,
+                        parent_is_leaf: true,
+                        can_trash: true,
+                    },
+                ],
+                errors: Vec::new(),
+                skipped: 0,
+                elapsed: Duration::from_millis(150),
+            }))
+            .unwrap();
+        settle(&mut app, &ctx);
+
+        // Batch 2 (Finished): larger folder `b` (3000 B, 1 file) arrives later so
+        // streaming splices `b` on the right (opposite of a fresh Size build).
+        stream_tx
+            .send(scan::ScanStreamEvent::Finished(scan::ScanBatch {
+                directories: vec![scan::DirectoryFact {
+                    path: dir_b.clone(),
+                    identity: dir_b_id,
+                    enumeration_complete: true,
+                    has_subdirectories: false,
+                    excluded: false,
+                }],
+                files: vec![scan::FileEntry {
+                    path: dir_b.join("g1"),
+                    parent: Arc::from(dir_b.as_path()),
+                    size: 3000,
+                    identity: scan::FileIdentity {
+                        device: 1,
+                        inode: 12,
+                    },
+                    parent_identity: dir_b_id,
+                    parent_is_leaf: true,
+                    can_trash: true,
+                }],
+                errors: Vec::new(),
+                skipped: 0,
+                elapsed: Duration::from_millis(300),
+            }))
+            .unwrap();
+        done_tx.send(Ok(())).unwrap();
+        settle(&mut app, &ctx);
+
+        let rects_by_path = |scene: &UiScene| -> HashMap<PathBuf, treemap::Rect> {
+            scene
+                .tiles
+                .values()
+                .map(|t| (t.path.clone(), t.rect))
+                .collect()
+        };
+
+        let size_before = rects_by_path(app.ui_scene.as_ref().unwrap());
+        assert!(
+            size_before[&dir_a].x < size_before[&dir_b].x,
+            "streamed Size layout should keep earlier `a` to the left of larger `b`"
+        );
+
+        // Switch Size -> FileCount -> Size: the Size layout must stay identical!
+        app.set_layout_mode(LayoutMode::FileCount);
+        settle(&mut app, &ctx);
+        let count_first = rects_by_path(app.ui_scene.as_ref().unwrap());
+        assert_eq!(app.ui_scene.as_ref().unwrap().mode, LayoutMode::FileCount);
+
+        app.set_layout_mode(LayoutMode::Size);
+        settle(&mut app, &ctx);
+        let size_after = rects_by_path(app.ui_scene.as_ref().unwrap());
+        assert_eq!(app.ui_scene.as_ref().unwrap().mode, LayoutMode::Size);
+        assert_eq!(
+            size_after, size_before,
+            "returning to Size mode must preserve the exact prior Size layout"
+        );
+
+        // Switch back to FileCount: FileCount layout must stay identical too!
+        app.set_layout_mode(LayoutMode::FileCount);
+        settle(&mut app, &ctx);
+        assert_eq!(
+            rects_by_path(app.ui_scene.as_ref().unwrap()),
+            count_first,
+            "returning to FileCount mode must preserve the exact prior FileCount layout"
+        );
+
+        // Remove a file and resize while in FileCount mode, then switch back to Size:
+        // Size must apply both the deferred dirty edit and the resize incrementally
+        // while still keeping `a` on the left of `b`.
+        let generation = app.ui_scene.as_ref().unwrap().generation;
+        app.worker
+            .as_ref()
+            .unwrap()
+            .tx
+            .send(WorkerCmd::RemoveFile {
+                generation,
+                path: dir_a.join("f2"),
+                identity: scan::FileIdentity {
+                    device: 1,
+                    inode: 11,
+                },
+            })
+            .unwrap();
+        app.worker_busy = true;
+        settle(&mut app, &ctx);
+
+        let resized_phys = [640, 420];
+        app.worker
+            .as_ref()
+            .unwrap()
+            .tx
+            .send(WorkerCmd::Resize {
+                generation,
+                physical_size: resized_phys,
+            })
+            .unwrap();
+        app.worker_busy = true;
+        settle(&mut app, &ctx);
+        assert_eq!(app.ui_scene.as_ref().unwrap().physical_size, resized_phys);
+
+        app.set_layout_mode(LayoutMode::Size);
+        settle(&mut app, &ctx);
+        let size_after_edit = app.ui_scene.as_ref().unwrap();
+        assert_eq!(size_after_edit.mode, LayoutMode::Size);
+        assert_eq!(size_after_edit.physical_size, resized_phys);
+        let edited_rects = rects_by_path(size_after_edit);
+        assert!(
+            edited_rects[&dir_a].x < edited_rects[&dir_b].x,
+            "deferred edit + resize on cached Size layout must preserve persistent order"
+        );
+        let area_a = edited_rects[&dir_a].w * edited_rects[&dir_a].h;
+        let area_b = edited_rects[&dir_b].w * edited_rects[&dir_b].h;
+        assert!(
+            ((area_b / area_a) - 6.0).abs() < 1e-3,
+            "expected updated 3000:500 = 6:1 size ratio after deferred removal, got {}",
+            area_b / area_a
+        );
     }
 }
