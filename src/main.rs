@@ -1932,7 +1932,7 @@ impl App {
         } else {
             ("扫描已停止".into(), 0, false)
         };
-        let anchor = (skipped > 0).then(|| {
+        let anchor = (skipped > 0 || self.show_errors).then(|| {
             let trigger = ui
                 .add(
                     egui::Button::new(
@@ -1962,13 +1962,9 @@ impl App {
     }
 
     fn show_log_drawer(&mut self, ui: &egui::Ui, anchor: Option<f32>, top: f32) {
-        let Some(left) = anchor else {
-            self.show_errors = false;
+        let Some(left) = anchor.filter(|_| self.show_errors) else {
             return;
         };
-        if !self.show_errors {
-            return;
-        }
 
         let errors = self
             .stats
@@ -2013,21 +2009,20 @@ impl App {
                             )
                             .inner;
                         ui.separator();
-                        egui::ScrollArea::vertical()
-                            .max_height(list_height)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 5.0;
-                                let description = if errors.is_empty() {
-                                    "暂无读取错误详情。"
-                                } else {
-                                    "读取错误详情（最多保留 24 条）"
-                                };
-                                ui.label(RichText::new(description).color(MUTED));
-                                for error in errors {
-                                    wrapped_text(ui, error.clone(), 14.0, TEXT);
-                                }
-                            });
+                        if errors.is_empty() {
+                            ui.label(RichText::new("暂无读取错误详情。").color(MUTED));
+                        } else {
+                            ui.spacing_mut().item_spacing.y = 5.0;
+                            let row_height = ui.text_style_height(&egui::TextStyle::Body);
+                            egui::ScrollArea::vertical()
+                                .max_height(list_height)
+                                .auto_shrink([false, true])
+                                .show_rows(ui, row_height, errors.len(), |ui, rows| {
+                                    for error in &errors[rows] {
+                                        ui.add(egui::Label::new(error.as_str()).truncate());
+                                    }
+                                });
+                        }
                         close
                     })
                     .inner
@@ -2586,7 +2581,8 @@ mod tests {
         let ctx = egui::Context::default();
         ctx.set_theme(egui::Theme::Dark);
         ctx.style_mut_of(egui::Theme::Dark, |style| style.animation_time = 0.0);
-        let mut frame = |events| {
+        let mut frame = |events, skipped| {
+            app.stats.as_mut().unwrap().skipped = skipped;
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0))),
                 events,
@@ -2596,7 +2592,7 @@ mod tests {
             output.textures_delta.clear();
             (app.canvas_rect.unwrap(), output.shapes)
         };
-        let (collapsed, shapes) = frame(vec![]);
+        let (collapsed, shapes) = frame(vec![], 107_462);
         let trigger = shapes
             .iter()
             .find_map(|shape| match &shape.shape {
@@ -2619,25 +2615,28 @@ mod tests {
             .expect("toolbar shows the layout mode");
         assert!((mode.y - trigger.y).abs() <= 2.0);
 
-        let mut click = |pos| {
+        let mut click = |pos, skipped, settled_skipped| {
             for pressed in [true, false] {
-                frame(vec![
-                    egui::Event::PointerMoved(pos),
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ]);
+                frame(
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    skipped,
+                );
             }
-            let mut settled = frame(vec![]);
+            let mut settled = frame(vec![], settled_skipped);
             for _ in 0..20 {
-                settled = frame(vec![]);
+                settled = frame(vec![], settled_skipped);
             }
             settled
         };
-        let (remaining, opened) = click(trigger);
+        let (remaining, opened) = click(trigger, 107_462, 0);
         assert_eq!(remaining, collapsed);
         let drawer = ctx
             .memory(|memory| memory.area_rect(egui::Id::unique("scan_log")))
@@ -2657,7 +2656,7 @@ mod tests {
             .expect("open drawer shows its close button");
         assert!(close.y > trigger.y);
         assert!(close.x < trigger.x + 480.0);
-        let (_, closed) = click(close);
+        let (_, closed) = click(close, 0, 0);
         assert!(!closed.iter().any(|shape| matches!(
             &shape.shape,
             egui::epaint::Shape::Text(text) if text.galley.text() == "关闭"

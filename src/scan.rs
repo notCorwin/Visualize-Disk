@@ -422,9 +422,7 @@ impl Default for TraversalState {
 
 impl TraversalState {
     fn log_error(&mut self, detail: String) {
-        if self.logged_errors.len() < ERROR_DETAIL_LIMIT
-            && self.logged_errors.insert(detail.clone())
-        {
+        if self.logged_errors.insert(detail.clone()) {
             self.errors.push(detail);
         }
     }
@@ -1233,20 +1231,17 @@ fn root_error(error: &std::io::Error) -> String {
     }
 }
 
-pub(crate) const ERROR_DETAIL_LIMIT: usize = 24;
-
-pub(crate) fn merge_error_details(
-    details: &mut Vec<String>,
-    incoming: impl IntoIterator<Item = String>,
-) {
-    for detail in incoming {
-        if details.len() >= ERROR_DETAIL_LIMIT {
-            break;
-        }
-        if !details.contains(&detail) {
-            details.push(detail);
-        }
+pub(crate) fn merge_error_details(details: &mut Vec<String>, incoming: Vec<String>) {
+    if incoming.is_empty() {
+        return;
     }
+    let mut seen: HashSet<_> = details.iter().map(String::as_str).collect();
+    let new_details: Vec<_> = incoming
+        .iter()
+        .filter(|detail| seen.insert(detail.as_str()))
+        .cloned()
+        .collect();
+    details.extend(new_details);
 }
 
 fn record_error(
@@ -1256,15 +1251,12 @@ fn record_error(
     error: &std::io::Error,
 ) {
     state.skipped += 1;
-    // Bound diagnostic memory even when scanning inaccessible system trees.
-    if errors.len() < ERROR_DETAIL_LIMIT {
-        let reason = match error.kind() {
-            std::io::ErrorKind::PermissionDenied => "无访问权限",
-            std::io::ErrorKind::NotFound => "扫描期间已移除",
-            _ => "无法读取",
-        };
-        merge_error_details(errors, [format!("{}：{reason}", path.display())]);
-    }
+    let reason = match error.kind() {
+        std::io::ErrorKind::PermissionDenied => "无访问权限",
+        std::io::ErrorKind::NotFound => "扫描期间已移除",
+        _ => "无法读取",
+    };
+    errors.push(format!("{}：{reason}", path.display()));
 }
 
 #[cfg(test)]
@@ -1272,9 +1264,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn duplicate_error_details_do_not_take_slots_after_a_stream_flush() {
+    fn all_distinct_error_details_survive_stream_flushes() {
         let mut state = TraversalState::default();
-        for index in 0..ERROR_DETAIL_LIMIT - 1 {
+        for index in 0..64 {
             state.log_error(format!("/dir/{index}：无访问权限"));
         }
         let mut first_batch = std::mem::take(&mut state.errors);
@@ -1284,8 +1276,8 @@ mod tests {
         assert_eq!(state.errors, [last_detail.clone()]);
 
         let replayed = first_batch[0].clone();
-        merge_error_details(&mut first_batch, [replayed, last_detail.clone()]);
-        assert_eq!(first_batch.len(), ERROR_DETAIL_LIMIT);
+        merge_error_details(&mut first_batch, vec![replayed, last_detail.clone()]);
+        assert_eq!(first_batch.len(), 65);
         assert_eq!(first_batch.last(), Some(&last_detail));
     }
 
