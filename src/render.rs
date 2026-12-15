@@ -12,7 +12,7 @@ pub const HEIGHT_TILE_SIDE: usize = 16;
 // eframe requests wgpu's default 128 MiB limit per storage binding on Metal.
 const MAX_GPU_STORAGE_BYTES: usize = 128 * 1024 * 1024;
 pub const NONE: u32 = u32::MAX;
-pub const BACKGROUND: Color32 = Color32::from_rgb(19, 23, 29);
+pub const BACKGROUND: Color32 = Color32::from_rgb(13, 16, 22);
 
 // Logical-point design tokens for the shared platform material.
 const MIN_PLATFORM_SIDE: f32 = 28.0;
@@ -26,11 +26,11 @@ const BEVEL_WIDTH: f32 = 3.0;
 const LAYER_HEIGHT: f32 = 4.0;
 pub const LIGHT_REACH: f32 = 6.0;
 const DECORATION_DECAY: f32 = 0.9;
-const FILE_SHADE_LIGHT: f64 = 1.12;
-const FILE_SHADE_X: f64 = 0.12;
-const FILE_SHADE_Y: f64 = 0.10;
-const TILE_BEVEL_LIGHT: f32 = 1.07;
-const TILE_BEVEL_SHADOW: f32 = 0.78;
+const FILE_SHADE_LIGHT: f64 = 1.06;
+const FILE_SHADE_X: f64 = 0.05;
+const FILE_SHADE_Y: f64 = 0.08;
+const TILE_BEVEL_LIGHT: f32 = 0.88;
+const TILE_BEVEL_SHADOW: f32 = 0.62;
 const EDGE_LEFT: u8 = 1;
 const EDGE_TOP: u8 = 2;
 const EDGE_RIGHT: u8 = 4;
@@ -323,9 +323,9 @@ fn illuminate(color: Color32, field: &HeightField, x: f32, y: f32) -> Color32 {
         (field.sample(x + NORMAL_STEP, y) - field.sample(x - NORMAL_STEP, y)) / (2.0 * NORMAL_STEP);
     let gy =
         (field.sample(x, y + NORMAL_STEP) - field.sample(x, y - NORMAL_STEP)) / (2.0 * NORMAL_STEP);
-    let normal = (0.46 * (gx + gy) / (1.0 + (gx * gx + gy * gy).sqrt())).clamp(-0.36, 0.34);
+    let normal = (0.17 * (gx + gy) / (1.0 + (gx * gx + gy * gy).sqrt())).clamp(-0.36, 0.34);
     let occlusion = contact_occlusion(field, x, y);
-    let light = normal - 0.48 * occlusion;
+    let light = normal - 0.24 * occlusion;
     let alpha = color.a();
     let channel = |value: u8| {
         let value = value as f32;
@@ -376,9 +376,9 @@ fn tile_grain_delta(gx: u32, gy: u32, level: u8) -> f32 {
     h ^= h >> 12;
     let centered = ((h >> 24) as f32) * (1.0 / 127.5) - 1.0;
     let amp = match level {
-        1 => 0.025,
-        2 => 0.042,
-        _ => 0.060,
+        1 => 0.012,
+        2 => 0.020,
+        _ => 0.028,
     };
     centered * amp
 }
@@ -1031,8 +1031,9 @@ pub fn raster_region_for_backend(
                 let row_light = (edges & EDGE_TOP) != 0 && ly == y0;
                 for (offset, pixel) in px[start..end].iter_mut().enumerate() {
                     let gx_u = gx0 + offset;
-                    let mut shade =
-                        row_shade + gx_u as f32 * step_x + tile_grain_delta(gx_u as u32, gy_u as u32, draw.grain);
+                    let mut shade = row_shade
+                        + gx_u as f32 * step_x
+                        + tile_grain_delta(gx_u as u32, gy_u as u32, draw.grain);
                     let is_shadow = row_shadow || ((edges & EDGE_RIGHT) != 0 && offset + 1 == span);
                     let is_light = row_light || ((edges & EDGE_LEFT) != 0 && offset == 0);
                     if is_shadow {

@@ -92,8 +92,8 @@ fn illuminate(color: vec4<f32>, world: vec2<f32>) -> vec4<f32> {
     let vertical = vec2<f32>(0.0, 0.6);
     let gx = (sample_height(world + horizontal) - sample_height(world - horizontal)) / 1.2;
     let gy = (sample_height(world + vertical) - sample_height(world - vertical)) / 1.2;
-    let normal = clamp(0.46 * (gx + gy) / (1.0 + sqrt(gx * gx + gy * gy)), -0.36, 0.34);
-    let light = normal - 0.48 * contact_occlusion(world);
+    let normal = clamp(0.17 * (gx + gy) / (1.0 + sqrt(gx * gx + gy * gy)), -0.36, 0.34);
+    let light = normal - 0.24 * contact_occlusion(world);
     var channels = color.rgb * (1.0 + light);
     if light >= 0.0 {
         channels = color.rgb + (vec3<f32>(color.a) - color.rgb) * light;
@@ -112,11 +112,11 @@ fn tile_grain_delta(pixel: vec2<u32>, level: u32) -> f32 {
     h = h * 0x2c1b3c6du;
     h = h ^ (h >> 12u);
     let centered = f32(h >> 24u) * (1.0 / 127.5) - 1.0;
-    var amp = 0.060;
+    var amp = 0.028;
     if level == 1u {
-        amp = 0.025;
+        amp = 0.012;
     } else if level == 2u {
-        amp = 0.042;
+        amp = 0.020;
     }
     return centered * amp;
 }
@@ -194,9 +194,9 @@ fn paint(@builtin(global_invocation_id) thread: vec3<u32>) {
             let is_light = ((edges & 1u) != 0u && local.x == primitive.bounds.x)
                 || ((edges & 2u) != 0u && local.y == primitive.bounds.y);
             if is_shadow {
-                factor = factor * 0.78;
+                factor = factor * 0.62;
             } else if is_light {
-                factor = factor * 1.07;
+                factor = factor * 0.88;
             }
             color = shade(primitive.material.x, max(factor, 0.0));
             file = true;

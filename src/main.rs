@@ -9,9 +9,18 @@ mod render;
 mod scan;
 mod scene;
 mod treemap;
+mod ui;
 mod watcher;
 
-use eframe::egui::{self, Color32, FontId, Pos2, Rect, RichText, Sense, Vec2};
+use ui::configure;
+#[cfg(test)]
+use ui::tooltip_size;
+
+#[cfg(test)]
+use eframe::egui::Pos2;
+use eframe::egui::{self, Color32, Rect, Vec2};
+#[cfg(all(test, target_os = "macos"))]
+use eframe::egui::{FontId, RichText};
 use scene::{LayoutMode, NodeId, TileInfo};
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
@@ -25,22 +34,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-const BG: Color32 = Color32::from_rgb(19, 23, 29);
-const PANEL: Color32 = Color32::from_rgb(26, 31, 39);
-const TEXT: Color32 = Color32::from_rgb(226, 232, 239);
-const MUTED: Color32 = Color32::from_rgb(143, 158, 176);
-const ACCENT: Color32 = Color32::from_rgb(104, 196, 190);
 pub(crate) const PALETTE_LEN: usize = 4;
-// Four-color architectural palette staggered across perceptual luminance
-// (CIELAB L* ≈ 35.8, 48.8, 57.3, 68.5) so every adjacent pair separates in
-// both hue and monochrome value without glaring in dark mode.
+// Adjacent folder colors are assigned by the layout engine. Direct files
+// inherit the parent hue and vary in brightness within that family.
 const PALETTE: [Color32; PALETTE_LEN] = [
-    Color32::from_rgb(0x45, 0x56, 0x67), // Deep Slate
-    Color32::from_rgb(0x4E, 0x7D, 0x70), // Pine Sage
-    Color32::from_rgb(0xBC, 0x79, 0x60), // Terracotta
-    Color32::from_rgb(0xB3, 0xA6, 0x88), // Warm Linen
+    Color32::from_rgb(96, 148, 232),
+    Color32::from_rgb(68, 187, 173),
+    Color32::from_rgb(164, 142, 227),
+    Color32::from_rgb(238, 176, 105),
 ];
-const FILE_VALUE_STEPS: [f32; PALETTE_LEN] = [0.92, 0.98, 1.03, 1.09];
+const FILE_VALUE_STEPS: [f32; PALETTE_LEN] = [0.90, 0.96, 1.02, 1.08];
 
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(180);
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(120);
@@ -104,209 +107,11 @@ pub(crate) fn preferred_color_index(path: &Path) -> u8 {
 /// perspective) and optional sibling-file luminance variation.
 pub(crate) fn tile_color(color_idx: u8, depth: u8, file_variant: Option<u8>) -> Color32 {
     let base = PALETTE[(color_idx as usize) % PALETTE_LEN];
-    let depth_lift = 1.0 + (depth as f32 * 0.024).min(0.12);
+    let depth_lift = 1.0 + (depth as f32 * 0.012).min(0.06);
     let variant = file_variant.map_or(1.0, |v| FILE_VALUE_STEPS[(v as usize) % PALETTE_LEN]);
     let factor = depth_lift * variant;
     let scale = |channel: u8| (channel as f32 * factor).round().clamp(0.0, 255.0) as u8;
     Color32::from_rgb(scale(base.r()), scale(base.g()), scale(base.b()))
-}
-
-fn configure(ctx: &egui::Context) {
-    configure_fonts(ctx);
-    ctx.set_theme(egui::Theme::Dark);
-    let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
-    style.visuals = egui::Visuals::dark();
-    style.visuals.panel_fill = PANEL;
-    style.visuals.window_fill = PANEL;
-    style.visuals.extreme_bg_color = BG;
-    style.visuals.override_text_color = Some(TEXT);
-    style.visuals.selection.bg_fill = ACCENT.gamma_multiply(0.35);
-    style.visuals.widgets.active.bg_fill = ACCENT.gamma_multiply(0.5);
-    style.spacing.item_spacing = Vec2::new(10.0, 10.0);
-    style.spacing.button_padding = Vec2::new(12.0, 7.0);
-    style
-        .text_styles
-        .insert(egui::TextStyle::Body, FontId::proportional(14.0));
-    style
-        .text_styles
-        .insert(egui::TextStyle::Button, FontId::proportional(14.0));
-    ctx.set_style_of(egui::Theme::Dark, style);
-}
-
-fn configure_fonts(ctx: &egui::Context) {
-    use fontique::{Collection, GenericFamily, QueryStatus, SourceCache};
-
-    let fallback =
-        egui_system_font_provider::SystemFontProvider::new().with_locale(Some("zh-Hans"));
-    ctx.add_font_provider(Arc::new(fallback));
-
-    let mut fonts = egui::FontDefinitions::default();
-    let mut collection = Collection::default();
-    let mut sources = SourceCache::default();
-    for (family, name, candidates) in [
-        (
-            egui::FontFamily::Proportional,
-            "system-ui",
-            [GenericFamily::SystemUi, GenericFamily::SansSerif].as_slice(),
-        ),
-        (
-            egui::FontFamily::Monospace,
-            "system-monospace",
-            [GenericFamily::Monospace].as_slice(),
-        ),
-    ] {
-        let mut query = collection.query(&mut sources);
-        query.set_families(candidates.iter().copied());
-        let mut face = None;
-        query.matches_with(|font| {
-            let (bytes, _) = font.blob.clone().into_raw_parts();
-            face = Some(egui::FontData::from_blob(bytes, font.index));
-            QueryStatus::Stop
-        });
-        if let Some(face) = face {
-            fonts.font_data.insert(name.into(), face.into());
-            fonts.families.insert(family, vec![name.into()]);
-        }
-    }
-    ctx.set_fonts(fonts);
-}
-
-fn wrapped_text(ui: &mut egui::Ui, text: String, size: f32, color: Color32) -> egui::Response {
-    let mut job = egui::text::LayoutJob::simple(
-        text,
-        FontId::proportional(size),
-        color,
-        ui.available_width(),
-    );
-    job.wrap.break_anywhere = true;
-    ui.add(egui::Label::new(job).wrap())
-}
-
-fn tooltip_pointer(response: &egui::Response) -> Option<Pos2> {
-    response.hover_pos().or_else(|| {
-        egui::Tooltip::was_tooltip_open_last_frame(&response.ctx, response.id)
-            .then(|| response.ctx.pointer_hover_pos())
-            .flatten()
-            .filter(|pos| response.rect.contains(*pos))
-    })
-}
-
-fn wrap_path(ctx: &egui::Context, path: &str, width: f32) -> String {
-    let mut result = String::with_capacity(path.len());
-    let mut line = String::new();
-    for part in path.split_inclusive(['/', '\\']) {
-        let mut candidate = line.clone();
-        candidate.push_str(part);
-        let candidate_width = ctx.fonts_mut(|fonts| {
-            fonts
-                .layout_no_wrap(candidate, FontId::proportional(14.0), MUTED)
-                .size()
-                .x
-        });
-        if !line.is_empty() && candidate_width > width {
-            result.push_str(&line);
-            result.push('\n');
-            line.clear();
-        }
-        line.push_str(part);
-    }
-    result.push_str(&line);
-    result
-}
-
-fn tooltip_size(size: u64, folder: bool) -> String {
-    if folder {
-        format!("文件夹 {}", bytes(size))
-    } else {
-        bytes(size)
-    }
-}
-
-fn show_tile_tooltip(response: &egui::Response, tile: &TileInfo, mode: LayoutMode) {
-    if !response.enabled() || tooltip_pointer(response).is_none() {
-        return;
-    }
-    let available = (response.ctx.content_rect().width() - 32.0).max(1.0);
-    let natural = response.ctx.fonts_mut(|fonts| {
-        fonts
-            .layout_no_wrap(
-                tile.path.to_string_lossy().into_owned(),
-                FontId::proportional(14.0),
-                MUTED,
-            )
-            .size()
-            .x
-    });
-    let width = natural.max(220.0).min(360.0).min(available);
-    let metric = match mode {
-        LayoutMode::Size => tooltip_size(tile.size, tile.is_folder),
-        LayoutMode::FileCount => format!("{} 个文件", tile.file_count),
-    };
-    egui::Tooltip::for_widget(response)
-        .at_pointer()
-        .width(width)
-        .show(|ui| {
-            ui.set_width(width);
-            let path = wrap_path(ui.ctx(), &tile.path.to_string_lossy(), width);
-            let name = tile
-                .path
-                .file_name()
-                .unwrap_or_else(|| tile.path.as_os_str())
-                .to_string_lossy();
-            let content_height = ui.ctx().fonts_mut(|fonts| {
-                let layout = |text: String, size| {
-                    let mut job = egui::text::LayoutJob::simple(
-                        text,
-                        FontId::proportional(size),
-                        TEXT,
-                        width,
-                    );
-                    job.wrap.break_anywhere = true;
-                    job
-                };
-                fonts.layout_job(layout(name.into_owned(), 15.0)).size().y
-                    + fonts.layout_job(layout(metric.clone(), 14.0)).size().y
-                    + fonts.layout_job(layout(path, 14.0)).size().y
-            }) + 2.0 * ui.spacing().item_spacing.y;
-            let max_height = (ui.ctx().content_rect().height() * 0.5 - 50.0).max(1.0);
-            if content_height <= max_height {
-                tile_tooltip_content(ui, tile, &metric);
-                return;
-            }
-            let scroll_id = egui::Id::unique(("file-tooltip-scroll", &tile.path));
-            let previous_offset = ui
-                .ctx()
-                .data(|data| data.get_temp::<f32>(scroll_id))
-                .unwrap_or(0.0);
-            let wheel = ui.ctx().input(|input| input.smooth_scroll_delta.y);
-            let content = egui::ScrollArea::vertical()
-                .id_salt(scroll_id)
-                .max_height(max_height)
-                .auto_shrink([false, true])
-                .vertical_scroll_offset((previous_offset - wheel).max(0.0))
-                .show(ui, |ui| tile_tooltip_content(ui, tile, &metric));
-            ui.ctx()
-                .data_mut(|data| data.insert_temp(scroll_id, content.state.clamped_offset().y));
-            if content.content_size.y > content.inner_rect.height() {
-                ui.label(RichText::new("滚动查看完整路径").color(MUTED).small());
-            }
-        });
-}
-
-fn tile_tooltip_content(ui: &mut egui::Ui, tile: &TileInfo, metric: &str) {
-    wrapped_text(
-        ui,
-        tile.path
-            .file_name()
-            .unwrap_or_else(|| tile.path.as_os_str())
-            .to_string_lossy()
-            .into_owned(),
-        15.0,
-        TEXT,
-    );
-    ui.label(metric);
-    let path = wrap_path(ui.ctx(), &tile.path.to_string_lossy(), ui.available_width());
-    wrapped_text(ui, path, 14.0, MUTED);
 }
 
 fn defer_drop<T: Send + 'static>(value: T) {
@@ -444,6 +249,7 @@ enum WorkerEvent {
         bounds: treemap::Rect,
         patch: render::RasterPatch,
         tiles: HashMap<NodeId, TileInfo>,
+        regions: Vec<scene::DirectoryRegion>,
         stats: SceneStats,
         new_root: bool,
         mode: LayoutMode,
@@ -452,12 +258,14 @@ enum WorkerEvent {
         generation: u64,
         patch: render::RasterPatch,
         tiles: HashMap<NodeId, TileInfo>,
+        regions: Vec<scene::DirectoryRegion>,
     },
     Patch {
         generation: u64,
         patches: Vec<render::RasterPatch>,
         removed_ids: Vec<NodeId>,
         upserted_tiles: Vec<TileInfo>,
+        regions: Option<Vec<scene::DirectoryRegion>>,
         stats: SceneStats,
     },
     StreamFinished {
@@ -518,7 +326,9 @@ impl ModeLayouts {
     }
 
     fn active_mut(&mut self) -> Option<&mut scene::LayoutTree> {
-        self.slot_mut(self.active_mode).as_mut().map(|c| &mut c.tree)
+        self.slot_mut(self.active_mode)
+            .as_mut()
+            .map(|c| &mut c.tree)
     }
 
     fn set_active(&mut self, tree: scene::LayoutTree) {
@@ -588,28 +398,27 @@ impl SceneWorker {
                 wake();
             };
 
-            let raster_frame =
-                |s: &scene::SceneTree, layout: &scene::LayoutTree, size, generation, new_root| {
-                    let patch = {
-                        let _timer = RenderTimer::start("full-raster-preparation");
-                        layout.raster_full_for_backend(
-                            size,
-                            &worker_token,
-                            generation,
-                            use_metal,
-                        )?
-                    };
-                    let tiles = layout.collect_visible_tiles(s);
-                    Some(WorkerEvent::FullFrame {
-                        generation,
-                        bounds: layout.bounds,
-                        patch,
-                        tiles,
-                        stats: make_stats(s),
-                        new_root,
-                        mode: layout.mode,
-                    })
+            let raster_frame = |s: &scene::SceneTree,
+                                layout: &scene::LayoutTree,
+                                size,
+                                generation,
+                                new_root| {
+                let patch = {
+                    let _timer = RenderTimer::start("full-raster-preparation");
+                    layout.raster_full_for_backend(size, &worker_token, generation, use_metal)?
                 };
+                let tiles = layout.collect_visible_tiles(s);
+                Some(WorkerEvent::FullFrame {
+                    generation,
+                    bounds: layout.bounds,
+                    patch,
+                    tiles,
+                    regions: layout.directory_regions(s),
+                    stats: make_stats(s),
+                    new_root,
+                    mode: layout.mode,
+                })
+            };
 
             let build_frame = |s: &scene::SceneTree, bounds, size, mode, generation, new_root| {
                 let px = render::logical_pixel_size(bounds, size);
@@ -654,6 +463,7 @@ impl SceneWorker {
                     patches,
                     removed_ids: diff.removed_ids,
                     upserted_tiles: diff.upserted_tiles,
+                    regions: Some(l.directory_regions(s)),
                     stats: make_stats(s),
                 });
                 wake();
@@ -698,7 +508,18 @@ impl SceneWorker {
                                 && let Some(dirty) = s.reconcile_scan(scan)
                             {
                                 layouts.mark_inactive_dirty(&dirty, false);
-                                if let Some(l) = layouts.active_mut() {
+                                if dirty.is_empty() {
+                                    // A rescan can change elapsed time and errors without moving a tile.
+                                    let _ = evt_tx.send(WorkerEvent::Patch {
+                                        generation,
+                                        patches: Vec::new(),
+                                        removed_ids: Vec::new(),
+                                        upserted_tiles: Vec::new(),
+                                        regions: None,
+                                        stats: make_stats(s),
+                                    });
+                                    wake();
+                                } else if let Some(l) = layouts.active_mut() {
                                     emit_dirty(s, l, &dirty, generation, physical_size, &evt_tx);
                                 } else {
                                     emit_idle(generation, &evt_tx);
@@ -824,6 +645,7 @@ impl SceneWorker {
                                     generation,
                                     patch,
                                     tiles,
+                                    regions: l.directory_regions(s),
                                 });
                                 if let Some(diff) = diff {
                                     let _ = evt_tx.send(WorkerEvent::Patch {
@@ -831,6 +653,7 @@ impl SceneWorker {
                                         patches: Vec::new(),
                                         removed_ids: diff.removed_ids,
                                         upserted_tiles: Vec::new(),
+                                        regions: None,
                                         stats: make_stats(s),
                                     });
                                 }
@@ -865,6 +688,7 @@ impl SceneWorker {
                                     patches,
                                     removed_ids: diff.removed_ids,
                                     upserted_tiles: diff.upserted_tiles,
+                                    regions: Some(l.directory_regions(s)),
                                     stats: make_stats(s),
                                 });
                                 wake();
@@ -1012,6 +836,7 @@ impl SceneWorker {
                             generation,
                             patch,
                             tiles,
+                            regions: l.directory_regions(s),
                         });
                         wake();
                     }
@@ -1259,6 +1084,7 @@ struct UiScene {
     texture: MapTexture,
     owners: render::OwnerGrid,
     tiles: HashMap<NodeId, TileInfo>,
+    regions: Vec<scene::DirectoryRegion>,
 }
 
 enum ScanJobKind {
@@ -1299,6 +1125,8 @@ struct App {
     access: permission::Access,
     permission_rx: Option<mpsc::Receiver<permission::Access>>,
     pending_scan: bool,
+    // A cancelled initial scan may leave an inspectable, incomplete map.
+    partial_scan: bool,
     job: Option<ScanJob>,
     pending_scan_result: Option<scan::ScanResult>,
     stats: Option<SceneStats>,
@@ -1321,6 +1149,7 @@ struct App {
     notice: Option<Notice>,
     show_errors: bool,
     canvas_rect: Option<Rect>,
+    view: ui::ViewState,
 }
 
 impl Default for App {
@@ -1329,6 +1158,7 @@ impl Default for App {
             access: permission::Access::Unverified,
             permission_rx: None,
             pending_scan: false,
+            partial_scan: false,
             job: None,
             pending_scan_result: None,
             stats: None,
@@ -1351,6 +1181,7 @@ impl Default for App {
             notice: None,
             show_errors: false,
             canvas_rect: None,
+            view: ui::ViewState::default(),
         }
     }
 }
@@ -1384,6 +1215,7 @@ impl App {
         self.access = permission::Access::Unverified;
         self.permission_rx = Some(rx);
         self.message = None;
+        self.notice = None;
     }
 
     fn permission_result(&mut self, access: permission::Access) -> bool {
@@ -1400,6 +1232,7 @@ impl App {
         if self.access != permission::Access::Granted {
             return;
         }
+        self.notice = None;
         if let Some(job) = self.job.take() {
             job.cancel.store(true, Ordering::Relaxed);
             defer_drop(job);
@@ -1473,8 +1306,9 @@ impl App {
         viewport: ViewportKey,
         ctx: &egui::Context,
     ) {
-        let same_root =
-            self.stats.as_ref().is_some_and(|s| s.root == scan.root) && self.ui_scene.is_some();
+        let same_root = !self.partial_scan
+            && self.stats.as_ref().is_some_and(|s| s.root == scan.root)
+            && self.ui_scene.is_some();
         let bounds = self
             .ui_scene
             .as_ref()
@@ -1535,6 +1369,7 @@ impl App {
         if self.access != permission::Access::Granted
             || self.trash_rx.is_some()
             || self.is_streaming_scan()
+            || self.partial_scan
         {
             return;
         }
@@ -1545,12 +1380,8 @@ impl App {
         else {
             return;
         };
-        let target_kind = if tile.is_folder {
-            file_actions::TargetKind::Directory
-        } else {
-            file_actions::TargetKind::File
-        };
-        if !tile.can_trash || !file_actions::can_move_target(&tile.path, target_kind) {
+        let target_kind = tile.target_kind();
+        if !tile.trash_allowed() {
             return;
         }
         let path = tile.path.clone();
@@ -1803,6 +1634,9 @@ impl App {
                 .as_ref()
                 .map_or_else(|| full_key.bounds(), |u| u.bounds);
             let mode = self.layout_mode;
+            if start_stream_cmd.is_some() {
+                self.partial_scan = true;
+            }
             let worker = self.ensure_worker(ctx);
             if let Some((root, real_root, root_identity)) = start_stream_cmd {
                 let generation = worker.bump_generation();
@@ -1905,6 +1739,7 @@ impl App {
                         bounds,
                         mut patch,
                         tiles,
+                        regions,
                         stats,
                         new_root,
                         mode,
@@ -1943,9 +1778,11 @@ impl App {
                             RenderTimer::report("first-map-submitted", start);
                         }
                         if new_root {
+                            self.partial_scan = false;
                             new_watch_root = Some((stats.root.clone(), stats.real_root.clone()));
                         }
                         self.selected = self.selected.filter(|id| tiles.contains_key(id));
+                        self.view.invalidate_tiles();
                         self.stats = Some(stats);
                         self.ui_scene = Some(UiScene {
                             generation,
@@ -1955,12 +1792,14 @@ impl App {
                             texture,
                             owners,
                             tiles,
+                            regions,
                         });
                     }
                     WorkerEvent::Resized {
                         generation,
                         mut patch,
                         tiles,
+                        regions,
                     } => {
                         if generation != worker.current_generation() {
                             defer_drop((patch, tiles));
@@ -1975,7 +1814,10 @@ impl App {
                                 render::OwnerGrid::take_from_patch(scene.bounds, &mut patch);
                             scene.physical_size = patch.size;
                             self.map_renderer.update(&mut scene.texture, patch, true);
+                            self.selected = self.selected.filter(|id| tiles.contains_key(id));
+                            self.view.invalidate_tiles();
                             scene.tiles = tiles;
+                            scene.regions = regions;
                         }
                     }
                     WorkerEvent::Patch {
@@ -1983,6 +1825,7 @@ impl App {
                         patches,
                         removed_ids,
                         upserted_tiles,
+                        regions,
                         stats,
                     } => {
                         if generation != worker.current_generation() {
@@ -1999,6 +1842,10 @@ impl App {
                                 scene.owners.apply_patch(&patch);
                                 self.map_renderer.update(&mut scene.texture, patch, false);
                             }
+                            if let Some(regions) = regions {
+                                scene.regions = regions;
+                            }
+                            let mut ranking_changed = !removed_ids.is_empty();
                             for id in &removed_ids {
                                 scene.tiles.remove(id);
                                 if self.selected == Some(*id) {
@@ -2006,7 +1853,25 @@ impl App {
                                 }
                             }
                             for tile in upserted_tiles {
-                                scene.tiles.insert(tile.id, tile);
+                                // A layout patch also contains neighbors that
+                                // only moved or changed color. Their list order
+                                // and search matches are still valid.
+                                let entry = scene.tiles.entry(tile.id);
+                                if !ranking_changed {
+                                    ranking_changed = match &entry {
+                                        std::collections::hash_map::Entry::Occupied(old) => {
+                                            let old = old.get();
+                                            old.size != tile.size
+                                                || old.file_count != tile.file_count
+                                                || old.path != tile.path
+                                        }
+                                        std::collections::hash_map::Entry::Vacant(_) => true,
+                                    };
+                                }
+                                entry.insert_entry(tile);
+                            }
+                            if ranking_changed {
+                                self.view.invalidate_tiles();
                             }
                         }
                     }
@@ -2016,6 +1881,7 @@ impl App {
                                 RenderTimer::report("final-map-submitted", start);
                             }
                             self.worker_busy = false;
+                            self.partial_scan = false;
                             new_watch_root = Some((stats.root.clone(), stats.real_root.clone()));
                             self.stats = Some(stats);
                         }
@@ -2077,476 +1943,6 @@ impl App {
                 ctx.request_repaint_after(deadline.saturating_duration_since(now));
             }
         }
-    }
-
-    fn overlays(&mut self, ctx: &egui::Context) {
-        self.collect_notices();
-        let mut dismiss = false;
-        if let Some(notice) = &self.notice {
-            if let Some(deadline) = notice.expires {
-                ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
-            }
-            egui::Area::new(egui::Id::unique("notification"))
-                .order(egui::Order::Foreground)
-                .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -44.0])
-                .show(ctx, |ui| {
-                    ui.set_max_width((ctx.content_rect().width() - 40.0).clamp(200.0, 560.0));
-                    egui::Frame::new()
-                        .fill(PANEL)
-                        .inner_margin(14.0)
-                        .corner_radius(8.0)
-                        .stroke(egui::Stroke::new(1.0_f32, MUTED.gamma_multiply(0.3)))
-                        .show(ui, |ui| {
-                            ui.horizontal_top(|ui| {
-                                let color = match notice.kind {
-                                    NoticeKind::Success => ACCENT,
-                                    NoticeKind::Info => TEXT,
-                                    NoticeKind::Error => Color32::from_rgb(235, 180, 116),
-                                };
-                                ui.add(
-                                    egui::Label::new(RichText::new(&notice.text).color(color))
-                                        .wrap(),
-                                );
-                                if ui.small_button("×").on_hover_text("关闭提示").clicked() {
-                                    dismiss = true;
-                                }
-                            });
-                        });
-                });
-        }
-        if dismiss {
-            self.notice = None;
-        }
-    }
-
-    fn status_controls(&mut self, ui: &mut egui::Ui) -> Option<f32> {
-        let (status, skipped, is_elapsed) = if let Some(job) = &self.job {
-            let progress = *job.progress.lock().unwrap_or_else(|e| e.into_inner());
-            let status = if self.stats.is_none() {
-                format!("{} 个文件 · {}", progress.files, bytes(progress.bytes))
-            } else if job.is_streaming() {
-                String::new()
-            } else {
-                "当前为上次扫描结果".into()
-            };
-            (status, progress.skipped, false)
-        } else if let Some(stats) = &self.stats {
-            (
-                format!("{:.1} 秒", stats.elapsed.as_secs_f64()),
-                stats.skipped,
-                true,
-            )
-        } else {
-            ("扫描已停止".into(), 0, false)
-        };
-        let anchor = (skipped > 0 || self.show_errors).then(|| {
-            let trigger = ui
-                .add(
-                    egui::Button::new(
-                        RichText::new(format!("跳过的路径与文件（{skipped}）"))
-                            .size(12.0)
-                            .color(MUTED),
-                    )
-                    .small()
-                    .frame(false),
-                )
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            if trigger.clicked() {
-                self.show_errors = !self.show_errors;
-            }
-            trigger.rect.left()
-        });
-        if !status.is_empty() {
-            let text = if is_elapsed {
-                RichText::new(&status).strong().color(ACCENT)
-            } else {
-                RichText::new(&status).size(12.0).color(MUTED)
-            };
-            ui.add(egui::Label::new(text).truncate())
-                .on_hover_text(status);
-        }
-        anchor
-    }
-
-    fn show_log_drawer(&mut self, ui: &egui::Ui, anchor: Option<f32>, top: f32) {
-        let Some(left) = anchor.filter(|_| self.show_errors) else {
-            return;
-        };
-
-        let errors = self
-            .stats
-            .as_ref()
-            .map_or(&[][..], |stats| stats.errors.as_slice());
-        let bounds = ui.ctx().content_rect().shrink(8.0);
-        let width = bounds.width().min(480.0);
-        let left = left.clamp(bounds.left(), bounds.right() - width);
-        let list_height = ((bounds.bottom() - top) * 0.35).clamp(0.0, 180.0);
-        let header_height = 24.0;
-        let drawer = egui::Area::new(egui::Id::unique("scan_log"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(Pos2::new(left, top))
-            .default_size(Vec2::new(width, list_height + header_height + 46.0))
-            .show(ui.ctx(), |ui| {
-                egui::Frame::new()
-                    .fill(PANEL)
-                    .stroke(egui::Stroke::new(1.0, BG))
-                    .inner_margin(12.0)
-                    .corner_radius(egui::CornerRadius {
-                        sw: 8,
-                        se: 8,
-                        ..Default::default()
-                    })
-                    .show(ui, |ui| {
-                        ui.set_width(width - 26.0);
-                        let close = ui
-                            .allocate_ui_with_layout(
-                                Vec2::new(ui.available_width(), header_height),
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let close =
-                                        ui.add(egui::Button::new("关闭").frame(false)).clicked();
-                                    ui.with_layout(
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            ui.label(RichText::new("跳过的路径与文件").strong());
-                                        },
-                                    );
-                                    close
-                                },
-                            )
-                            .inner;
-                        ui.separator();
-                        if errors.is_empty() {
-                            ui.label(RichText::new("暂无读取错误详情。").color(MUTED));
-                        } else {
-                            ui.spacing_mut().item_spacing.y = 5.0;
-                            let row_height = ui.text_style_height(&egui::TextStyle::Body);
-                            egui::ScrollArea::vertical()
-                                .max_height(list_height)
-                                .auto_shrink([false, true])
-                                .show_rows(ui, row_height, errors.len(), |ui, rows| {
-                                    for error in &errors[rows] {
-                                        ui.add(egui::Label::new(error.as_str()).truncate());
-                                    }
-                                });
-                        }
-                        close
-                    })
-                    .inner
-            });
-        if drawer.inner {
-            self.show_errors = false;
-        }
-    }
-
-    fn ui_root(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
-        self.ui_contents(ui);
-        if !ctx.egui_wants_keyboard_input()
-            && ctx.input_mut(|input| {
-                input.consume_key(egui::Modifiers::COMMAND, egui::Key::Backspace)
-            })
-            && let Some(id) = self.selected
-        {
-            self.trash_selected(id);
-        }
-        if self.job.is_some()
-            || self.reveal_rx.is_some()
-            || self.trash_rx.is_some()
-            || self.permission_rx.is_some()
-            || self.worker_busy
-            || self.watch_flush_at.is_some()
-        {
-            ctx.request_repaint_after(Duration::from_millis(80));
-        }
-    }
-
-    fn ui_contents(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
-        self.poll(&ctx);
-        if self.access != permission::Access::Granted {
-            self.canvas_rect = None;
-            egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(BG))
-                .show(ui, |ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space((ui.available_height() * 0.28).max(24.0));
-                        ui.label(
-                            RichText::new(if cfg!(windows) {
-                                "正在准备磁盘扫描"
-                            } else {
-                                "需要完全磁盘访问权限"
-                            })
-                            .size(28.0)
-                            .strong(),
-                        );
-                        ui.add_space(12.0);
-                        if self.permission_rx.is_some() {
-                            ui.spinner();
-                            ui.label("正在检查权限…");
-                        } else {
-                            let reason = if cfg!(windows) {
-                                "Windows 启动检查未完成。"
-                            } else if self.access == permission::Access::Denied {
-                                "macOS 尚未授权。"
-                            } else {
-                                "无法确认权限。"
-                            };
-                            ui.label(RichText::new(reason).color(MUTED));
-                            ui.add_space(12.0);
-                            if cfg!(windows) {
-                                ui.label("无法完成启动检查，请重新检查后重试。");
-                            } else {
-                                ui.label(
-                                    "在系统设置中添加并开启 /Applications/Visualize Disk.app。",
-                                );
-                                ui.label("授权后点击重新检查；若系统要求，请退出并重新打开应用。");
-                            }
-                            ui.add_space(20.0);
-                            ui.horizontal(|ui| {
-                                ui.add_space((ui.available_width() * 0.5 - 150.0).max(0.0));
-                                if cfg!(target_os = "macos")
-                                    && ui.button("打开完全磁盘访问权限设置").clicked()
-                                {
-                                    self.open_permissions();
-                                }
-                                if ui.button("重新检查").clicked() {
-                                    self.start();
-                                }
-                            });
-                        }
-                    });
-                });
-            self.overlays(&ctx);
-            return;
-        }
-
-        let mut reveal = None;
-        let mut trash = None;
-        let mut layout_mode = self.layout_mode;
-        let displayed_mode = self
-            .ui_scene
-            .as_ref()
-            .map_or(layout_mode, |scene| scene.mode);
-        let scanning = self.job.is_some();
-        let toolbar = egui::Panel::top("toolbar")
-            .show_separator_line(!scanning)
-            .frame(egui::Frame::new().fill(PANEL).inner_margin(16.0))
-            .show(ui, |ui| {
-                let padding = ui.spacing().button_padding;
-                let control_height =
-                    ui.text_style_height(&egui::TextStyle::Button) + 2.0 * padding.y;
-                ui.spacing_mut().interact_size.y = control_height;
-                ui.horizontal(|ui| {
-                    let selected = self.selected_tile().cloned();
-                    if ui
-                        .add_enabled(
-                            selected.is_some() && self.reveal_rx.is_none(),
-                            egui::Button::new(platform::REVEAL_LABEL),
-                        )
-                        .clicked()
-                    {
-                        reveal = selected.as_ref().map(|t| t.id);
-                    }
-                    let can_show_trash = selected.as_ref().is_none_or(|t| {
-                        t.can_trash
-                            && file_actions::can_move_target(
-                                &t.path,
-                                if t.is_folder {
-                                    file_actions::TargetKind::Directory
-                                } else {
-                                    file_actions::TargetKind::File
-                                },
-                            )
-                    });
-                    if can_show_trash
-                        && ui
-                            .add_enabled(
-                                selected.is_some()
-                                    && self.trash_rx.is_none()
-                                    && !self.is_streaming_scan(),
-                                egui::Button::new(format!("移到{}", platform::TRASH_NAME)),
-                            )
-                            .clicked()
-                    {
-                        trash = selected.as_ref().map(|t| t.id);
-                    }
-                    ui.separator();
-                    ui.selectable_value(&mut layout_mode, LayoutMode::Size, "按大小");
-                    ui.selectable_value(&mut layout_mode, LayoutMode::FileCount, "按文件数")
-                        .on_hover_text("显示没有子文件夹的文件夹，面积按其中的文件数量计算。");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if let Some(stats) = &self.stats {
-                            let count = format!("{} 个文件", stats.displayed_files(displayed_mode));
-                            match displayed_mode {
-                                LayoutMode::Size => {
-                                    ui.label(
-                                        RichText::new(bytes(stats.total_bytes))
-                                            .strong()
-                                            .color(ACCENT),
-                                    )
-                                    .on_hover_text("文件逻辑大小");
-                                    ui.label(count);
-                                }
-                                LayoutMode::FileCount => {
-                                    ui.label(RichText::new(count).strong().color(ACCENT))
-                                        .on_hover_text("图中所有文件夹的文件总数");
-                                }
-                            }
-                        }
-                        self.status_controls(ui)
-                    })
-                    .inner
-                })
-                .inner
-            });
-        if scanning {
-            let rect = toolbar.response.rect;
-            let track = Rect::from_min_max(
-                Pos2::new(rect.left(), rect.bottom() - 2.0),
-                rect.right_bottom(),
-            );
-            let painter = ui.painter_at(track);
-            painter.rect_filled(track, 0.0, ACCENT.gamma_multiply(0.22));
-            let segment = track.width() * 0.25;
-            let phase = (ctx.input(|input| input.time) / 1.6).fract() as f32;
-            let left = track.left() - segment + phase * (track.width() + segment);
-            painter.rect_filled(
-                Rect::from_min_size(Pos2::new(left, track.top()), Vec2::new(segment, 2.0)),
-                0.0,
-                ACCENT,
-            );
-            ctx.request_repaint_after(Duration::from_millis(33));
-        }
-        self.show_log_drawer(ui, toolbar.inner, toolbar.response.rect.bottom());
-        self.set_layout_mode(layout_mode);
-
-        if self.stats.is_none() && self.pending_scan_result.is_none() && self.job.is_none() {
-            egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(BG).inner_margin(12.0))
-                .show(ui, |ui| {
-                    self.canvas_rect = Some(ui.max_rect());
-                    ui.vertical_centered(|ui| {
-                        ui.add_space((ui.available_height() * 0.32).max(32.0));
-                        ui.label(RichText::new("扫描已停止").size(30.0).strong());
-                        ui.add_space(20.0);
-                        if ui.button("重试").clicked() {
-                            self.start();
-                        }
-                    });
-                });
-            self.overlays(&ctx);
-            return;
-        }
-
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG).inner_margin(12.0))
-            .show(ui, |ui| {
-                let viewport = ui.available_size().max(Vec2::splat(1.0));
-                let key = ViewportKey::new(viewport, ctx.pixels_per_point());
-                let (canvas, response) = ui.allocate_exact_size(viewport, Sense::click());
-                self.canvas_rect = Some(canvas);
-
-                if let Some(scan_data) = self.pending_scan_result.take() {
-                    self.submit_scan_result(scan_data, key, &ctx);
-                }
-                self.handle_resize(key, &ctx);
-
-                if self.job.is_none()
-                    && self
-                        .stats
-                        .as_ref()
-                        .is_some_and(|s| s.displayed_files(displayed_mode) == 0)
-                {
-                    ui.painter_at(canvas).text(
-                        canvas.center(),
-                        egui::Align2::CENTER_CENTER,
-                        match displayed_mode {
-                            LayoutMode::Size => "没有可显示的文件",
-                            LayoutMode::FileCount => "没有包含文件的叶子文件夹",
-                        },
-                        FontId::proportional(16.0),
-                        MUTED,
-                    );
-                    return;
-                }
-
-                let painter = ui.painter_at(canvas);
-                let pointer = tooltip_pointer(&response);
-                let mut hovered: Option<NodeId> = None;
-
-                if let Some(scene) = &self.ui_scene {
-                    let scale = Vec2::new(
-                        canvas.width() / scene.bounds.w.max(f32::EPSILON),
-                        canvas.height() / scene.bounds.h.max(f32::EPSILON),
-                    );
-                    painter.image(
-                        scene.texture.id(),
-                        canvas,
-                        Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-
-                    if let Some(p) = pointer {
-                        let wx = (p.x - canvas.min.x) / scale.x;
-                        let wy = (p.y - canvas.min.y) / scale.y;
-                        hovered = scene.owners.hit_test(wx, wy).map(NodeId);
-                    }
-
-                    for (id, width) in [(self.selected, 2.0_f32), (hovered, 1.5_f32)] {
-                        if let Some(tile) = id.and_then(|i| scene.tiles.get(&i)) {
-                            let r = tile.rect;
-                            let rect = Rect::from_min_size(
-                                canvas.min + Vec2::new(r.x * scale.x, r.y * scale.y),
-                                Vec2::new(r.w * scale.x, r.h * scale.y),
-                            );
-                            if rect.width() > 1.0 && rect.height() > 1.0 {
-                                if rect.width() > width * 2.0 + 3.0
-                                    && rect.height() > width * 2.0 + 3.0
-                                {
-                                    painter.rect_stroke(
-                                        rect.shrink(width + 0.5),
-                                        0.0,
-                                        egui::Stroke::new(1.0, BG),
-                                        egui::StrokeKind::Inside,
-                                    );
-                                }
-                                painter.rect_stroke(
-                                    rect.shrink(0.5),
-                                    0.0,
-                                    egui::Stroke::new(width, Color32::WHITE),
-                                    egui::StrokeKind::Inside,
-                                );
-                            }
-                        }
-                    }
-
-                    if let Some(id) = hovered
-                        && let Some(tile) = scene.tiles.get(&id)
-                    {
-                        if response.clicked() {
-                            self.selected = Some(id);
-                        }
-                        show_tile_tooltip(&response, tile, scene.mode);
-                    }
-                } else if self.job.is_none() {
-                    painter.text(
-                        canvas.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "正在生成视图…",
-                        FontId::proportional(16.0),
-                        MUTED,
-                    );
-                }
-            });
-
-        if let Some(id) = reveal {
-            self.reveal(id);
-        }
-        if let Some(id) = trash {
-            self.trash_selected(id);
-        }
-        self.overlays(&ctx);
     }
 }
 
@@ -2656,7 +2052,7 @@ fn main() -> eframe::Result {
 mod tests {
     use super::*;
 
-    fn snapshot() -> scan::ScanResult {
+    pub(super) fn snapshot() -> scan::ScanResult {
         let root = PathBuf::from("/disk");
         scan::ScanResult {
             root: root.clone(),
@@ -2751,7 +2147,7 @@ mod tests {
         output.textures_delta.clear();
     }
 
-    fn settle(app: &mut App, ctx: &egui::Context) {
+    pub(super) fn settle(app: &mut App, ctx: &egui::Context) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             let input = egui::RawInput {
@@ -2796,7 +2192,7 @@ mod tests {
             elapsed: Duration::ZERO,
         });
         let ctx = egui::Context::default();
-        ctx.set_theme(egui::Theme::Dark);
+        configure(&ctx);
         ctx.style_mut_of(egui::Theme::Dark, |style| style.animation_time = 0.0);
         let mut frame = |events, skipped| {
             app.stats.as_mut().unwrap().skipped = skipped;
