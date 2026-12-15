@@ -5,6 +5,7 @@ mod sidebar;
 mod states;
 #[cfg(test)]
 mod tests;
+mod titlebar;
 mod widgets;
 
 use crate::{
@@ -132,13 +133,15 @@ struct Workspace {
 }
 
 impl Workspace {
+    fn toolbar_rect(bounds: Rect) -> Rect {
+        let height = if bounds.width() < 1000. { 56. } else { 64. };
+        Rect::from_min_size(bounds.min, vec2(bounds.width(), height))
+    }
+
     fn new(bounds: Rect, hide_sidebar: bool) -> Self {
         let narrow = bounds.width() < 1000.;
         let pad = if narrow { 12. } else { 18. };
-        let toolbar = Rect::from_min_size(
-            bounds.min,
-            vec2(bounds.width(), if narrow { 56. } else { 64. }),
-        );
+        let toolbar = Self::toolbar_rect(bounds);
         let mut body = bounds;
         body.min.y = toolbar.bottom();
         let sidebar = (!hide_sidebar && bounds.width() >= 700.).then(|| {
@@ -162,16 +165,18 @@ impl Workspace {
 }
 
 impl App {
-    pub(crate) fn ui_root(&mut self, ui: &mut Ui) {
+    pub(crate) fn ui_root(&mut self, ui: &mut Ui, frame: Option<&eframe::Frame>) {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG))
             .show(ui, |ui| {
                 if self.access == Access::Granted {
-                    self.workspace(ui);
+                    self.workspace(ui, frame);
                 } else {
                     self.canvas_rect = None;
+                    let rect = Workspace::toolbar_rect(ui.max_rect());
+                    titlebar::TitleBar::new(ui, frame, rect).handle_input(&[]);
                     self.access_screen(ui);
                 }
             });
@@ -204,7 +209,7 @@ impl App {
                 .is_some_and(|s| s.displayed_files(self.displayed_mode()) > 0)
     }
 
-    fn workspace(&mut self, ui: &mut Ui) {
+    fn workspace(&mut self, ui: &mut Ui, frame: Option<&eframe::Frame>) {
         let ctx = ui.ctx().clone();
         self.shortcuts(&ctx);
         let layout = Workspace::new(ui.max_rect(), self.view.sidebar_hidden);
@@ -212,7 +217,7 @@ impl App {
             .job
             .as_ref()
             .map(|job| *job.progress.lock().unwrap_or_else(|e| e.into_inner()));
-        let log_anchor = self.toolbar(ui, layout.toolbar, progress);
+        let log_anchor = self.toolbar(ui, layout.toolbar, frame, progress);
         self.canvas_rect = Some(layout.canvas);
         let key = ViewportKey::new(layout.canvas.size(), ctx.pixels_per_point());
         if let Some(data) = self.pending_scan_result.take() {
@@ -308,17 +313,42 @@ impl App {
         }
     }
 
-    fn toolbar(&mut self, ui: &Ui, rect: Rect, progress: Option<ScanProgress>) -> Option<f32> {
+    fn toolbar(
+        &mut self,
+        ui: &Ui,
+        rect: Rect,
+        frame: Option<&eframe::Frame>,
+        progress: Option<ScanProgress>,
+    ) -> Option<f32> {
+        let bar = titlebar::TitleBar::new(ui, frame, rect);
         let p = ui.painter();
         p.rect_filled(rect, 0., PANEL);
         p.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1., LINE));
         let y = rect.center().y;
         let compact = rect.width() < 1000.;
         let has_map = self.has_map();
-        let pad = if compact { 14. } else { 20. };
-        let x = rect.left() + pad;
-        logo(p, at(x, y, 26., 26.));
-        let modes_left = if rect.width() >= 800. {
+        let available = rect.width() - bar.controls_width;
+        let icon_modes = available < 470.;
+        let dense = available < 360.;
+        let pad = if dense {
+            4.
+        } else if compact {
+            14.
+        } else {
+            20.
+        };
+        let x = rect.left() + bar.controls_width + pad;
+        if bar.controls_width > 0. {
+            p.vline(
+                rect.left() + bar.controls_width,
+                y - 10. ..=y + 10.,
+                Stroke::new(1., LINE),
+            );
+        }
+        if !dense {
+            logo(p, at(x, y, 26., 26.));
+        }
+        let modes_left = if available >= 770. {
             p.text(
                 pos2(x + 38., y),
                 Align2::LEFT_CENTER,
@@ -327,10 +357,22 @@ impl App {
                 TEXT,
             );
             x + 188.
+        } else if dense {
+            x
         } else {
             x + 46.
         };
-        let modes_width = if compact { 193. } else { 218. };
+        // At high UI zoom even the smallest window must fit six actions
+        // alongside the native window buttons, including the skipped log.
+        let step = ((rect.right() - pad - modes_left - 8.) / 6.).min(40.);
+        let button_width = (step - 2.).min(34.);
+        let modes_width = if icon_modes {
+            2. * step + 8.
+        } else if compact {
+            193.
+        } else {
+            218.
+        };
         let modes = at(modes_left, y, modes_width, 40.);
         p.rect(modes, 10., BG, Stroke::new(1., LINE), StrokeKind::Inside);
         let slot = (modes_width - 8.) / 2.;
@@ -344,6 +386,7 @@ impl App {
                 Style::Quiet
             };
             let control = Button::new(icon, label, style)
+                .compact(icon_modes)
                 .show(ui, at(modes.left() + 4. + slot * i, y, slot, 32.))
                 .on_hover_text(mode.explanation());
             if control.clicked() {
@@ -358,7 +401,7 @@ impl App {
             (Icon::Labels, "图块标签", self.view.labels_hidden),
         ] {
             let label = format!("{}{name}", if hidden { "显示" } else { "隐藏" });
-            right -= 34.;
+            right -= button_width;
             if Button::new(
                 icon,
                 &label,
@@ -371,7 +414,7 @@ impl App {
             .id(name)
             .enabled(has_map)
             .compact(true)
-            .show(ui, at(right, y, 34., 34.))
+            .show(ui, at(right, y, button_width, 34.))
             .on_hover_text(&label)
             .clicked()
             {
@@ -385,11 +428,13 @@ impl App {
                 }
                 ui.ctx().request_repaint();
             }
-            right -= 6.;
+            right -= step - button_width;
         }
-        right -= 10.;
-        p.vline(right, y - 10. ..=y + 10., Stroke::new(1., LINE));
-        right -= 16.;
+        if !dense {
+            right -= 10.;
+            p.vline(right, y - 10. ..=y + 10., Stroke::new(1., LINE));
+            right -= 16.;
+        }
 
         let scanning = self.job.is_some();
         let (icon, label) = if scanning {
@@ -397,8 +442,8 @@ impl App {
         } else {
             (Icon::Refresh, "重新扫描")
         };
-        let slim = rect.width() < 900.;
-        let width = if slim { 34. } else { 108. };
+        let slim = available < 900.;
+        let width = if slim { button_width } else { 108. };
         right -= width;
         let enabled = self.job.as_ref().map_or_else(
             || self.can_rescan(),
@@ -431,7 +476,7 @@ impl App {
                 self.launch_scan(ui.ctx());
             }
         }
-        right -= 12.;
+        right -= if dense { step - button_width } else { 12. };
         let skipped = progress
             .map(|v| v.skipped)
             .or_else(|| self.stats.as_ref().map(|s| s.skipped))
@@ -439,7 +484,9 @@ impl App {
         let anchor = (skipped > 0 || self.show_errors).then(|| {
             let available = right - modes.right() - 10.;
             let long = available >= 204. && skipped < 100_000_000;
-            let width = if long {
+            let width = if dense {
+                button_width
+            } else if long {
                 218_f32.min(available)
             } else {
                 116_f32.min(available)
@@ -469,6 +516,8 @@ impl App {
             }
             right
         });
+        let actions = at(right, y, rect.right() - pad - right, 34.);
+        bar.handle_input(&[modes, actions]);
         let space = right - modes.right() - 32.;
         let (status, color) = if scanning {
             let text = if !enabled {

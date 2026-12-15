@@ -18,7 +18,7 @@ fn frame(app: &mut App, ctx: &Context, events: Vec<Event>) -> FullOutput {
         events,
         ..Default::default()
     };
-    let mut out = ctx.run_ui(input, |ui| app.ui_root(ui));
+    let mut out = ctx.run_ui(input, |ui| app.ui_root(ui, None));
     out.textures_delta.clear();
     out
 }
@@ -254,7 +254,7 @@ fn minimum_window_keeps_the_selection_visible_when_hiding_and_restoring_panels()
             events,
             ..Default::default()
         };
-        let mut out = ctx.run_ui(input, |ui| app.ui_root(ui));
+        let mut out = ctx.run_ui(input, |ui| app.ui_root(ui, None));
         out.textures_delta.clear();
         assert_eq!(app.selected, selected);
         (
@@ -289,4 +289,206 @@ fn minimum_window_keeps_the_selection_visible_when_hiding_and_restoring_panels()
         );
     }
     assert_eq!(draw(vec![]), original);
+}
+
+#[cfg(target_os = "macos")]
+mod macos_titlebar {
+    use super::*;
+    use egui::{PointerButton, ViewportCommand, ViewportId};
+
+    #[test]
+    fn both_macos_renderers_keep_appkit_controls_and_hide_the_duplicate_title() {
+        use crate::{StartupRenderer, native_options};
+        for mode in [StartupRenderer::Metal, StartupRenderer::Glow] {
+            let window = native_options(mode).unwrap().viewport;
+            assert_eq!(window.fullsize_content_view, Some(true));
+            assert_eq!(window.title_shown, Some(false));
+            assert_eq!(window.titlebar_shown, Some(false));
+            assert_eq!(window.titlebar_buttons_shown, Some(true));
+            assert_ne!(window.decorations, Some(false));
+            assert_ne!(window.movable_by_window_background, Some(true));
+        }
+    }
+
+    fn pointer(pos: Pos2, pressed: bool) -> Vec<Event> {
+        vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    }
+
+    fn sent(out: &FullOutput, command: ViewportCommand) -> bool {
+        out.viewport_output[&ViewportId::ROOT]
+            .commands
+            .contains(&command)
+    }
+
+    #[test]
+    fn toolbar_controls_stay_disjoint_at_the_minimum_window_size() {
+        let (mut app, ctx) = workspace();
+        app.stats.as_mut().unwrap().skipped = 99_231;
+        for zoom in [1., 1.5, 2., 2.5, 3., 5.] {
+            ctx.set_zoom_factor(zoom);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(860., 560.) / zoom);
+                let bar = Workspace::toolbar_rect(screen);
+                app.toolbar(ui, bar, None, None);
+                let button = |name| ctx.read_response(ui.make_persistent_id(name)).unwrap().rect;
+                let mut edge = button("window_titlebar").left();
+                for name in [
+                    "按大小",
+                    "按文件数",
+                    "skipped",
+                    "重新扫描",
+                    "图块标签",
+                    "侧栏",
+                ] {
+                    let rect = button(name);
+                    assert!(rect.left() >= edge - 0.01, "{name} overlaps at {zoom}×");
+                    assert!(
+                        rect.width() > 0. && bar.contains_rect(rect),
+                        "{name} at {zoom}×"
+                    );
+                    edge = rect.right();
+                }
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn window_drag_begins_only_on_the_background_of_the_top_row() {
+        let (mut app, ctx) = workspace();
+        // Brand, space above the segmented control, and space above the sidebar toggle.
+        for pos in [pos2(151., 28.), pos2(330., 4.), pos2(869., 4.)] {
+            let down = frame(&mut app, &ctx, pointer(pos, true));
+            assert!(sent(&down, ViewportCommand::StartDrag), "{pos:?}");
+            let movement = frame(
+                &mut app,
+                &ctx,
+                vec![Event::PointerMoved(pos + vec2(16., 4.))],
+            );
+            assert!(!sent(&movement, ViewportCommand::StartDrag));
+            frame(&mut app, &ctx, pointer(pos, false));
+        }
+        // Native buttons, the layout switch, sidebar button, and map.
+        for pos in [
+            pos2(21., 28.),
+            pos2(61., 28.),
+            pos2(81., 28.),
+            pos2(332., 28.),
+            pos2(869., 28.),
+            pos2(250., 57.),
+            pos2(250., 150.),
+        ] {
+            let out = frame(&mut app, &ctx, pointer(pos, true));
+            assert!(!sent(&out, ViewportCommand::StartDrag), "{pos:?}");
+            frame(&mut app, &ctx, pointer(pos, false));
+        }
+        assert!(app.view.sidebar_hidden);
+    }
+
+    #[test]
+    fn a_fast_drag_uses_the_press_location_even_if_it_ends_over_the_map() {
+        let (mut app, ctx) = workspace();
+        let window = Rect::from_min_size(pos2(200., 150.), vec2(900., 600.));
+        let mut gesture = |start: Pos2, end: Pos2| {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, window.size())),
+                events: pointer(start, true),
+                ..Default::default()
+            };
+            raw.events.extend(pointer(end, false));
+            raw.viewports.get_mut(&raw.viewport_id).unwrap().outer_rect = Some(window);
+            let mut out = ctx.run_ui(raw, |ui| app.ui_root(ui, None));
+            out.textures_delta.clear();
+            assert!(!sent(&out, ViewportCommand::StartDrag));
+            out.viewport_output[&ViewportId::ROOT]
+                .commands
+                .iter()
+                .find_map(|c| {
+                    if let ViewportCommand::OuterPosition(pos) = c {
+                        Some(*pos)
+                    } else {
+                        None
+                    }
+                })
+        };
+        let brand = pos2(151., 28.);
+        assert_eq!(gesture(brand, pos2(201., 98.)), Some(pos2(250., 220.)));
+        assert_eq!(gesture(brand, brand + vec2(1., 1.)), None);
+        for from in [
+            pos2(21., 28.),
+            pos2(332., 28.),
+            pos2(869., 28.),
+            pos2(275., 150.),
+        ] {
+            assert_eq!(gesture(from, brand), None);
+        }
+    }
+
+    #[test]
+    fn double_click_toggles_zoom_and_fullscreen_gives_the_row_back_to_the_app() {
+        let ctx = Context::default();
+        configure(&ctx);
+        let mut app = App::default();
+        app.access = Access::Granted;
+        let mut time = 0.;
+        let mut draw = |maximized: bool, fullscreen: bool, events: Vec<Event>| {
+            // A pause between double-clicks keeps them separate from a triple-click.
+            time += if events.is_empty() { 0.5 } else { 0.04 };
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 760.))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            };
+            let viewport = input.viewports.get_mut(&input.viewport_id).unwrap();
+            viewport.maximized = Some(maximized);
+            viewport.fullscreen = Some(fullscreen);
+            let mut out = ctx.run_ui(input, |ui| app.ui_root(ui, None));
+            out.textures_delta.clear();
+            out
+        };
+        let title_left = |out: &FullOutput| {
+            out.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "Visualize Disk" => Some(t.pos.x),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let normal = draw(false, false, vec![]);
+        for (maximized, pos) in [(false, pos2(160., 32.)), (true, pos2(633., 32.))] {
+            draw(maximized, false, pointer(pos, true));
+            draw(maximized, false, pointer(pos, false));
+            draw(maximized, false, pointer(pos, true));
+            let out = draw(maximized, false, pointer(pos, false));
+            assert!(sent(&out, ViewportCommand::Maximized(!maximized)));
+            draw(!maximized, false, vec![]);
+        }
+        let fullscreen = draw(true, true, vec![]);
+        assert!(title_left(&normal) > title_left(&fullscreen) + 75.);
+        let down = draw(true, true, pointer(pos2(640., 32.), true));
+        assert!(!sent(&down, ViewportCommand::StartDrag));
+        let normal_again = draw(false, false, vec![]);
+        assert_eq!(title_left(&normal_again), title_left(&normal));
+    }
+
+    #[test]
+    fn permission_screen_keeps_the_titlebar_draggable() {
+        let mut app = App::default();
+        app.access = Access::Denied;
+        let ctx = Context::default();
+        configure(&ctx);
+        frame(&mut app, &ctx, vec![]);
+        let down = frame(&mut app, &ctx, pointer(pos2(440., 28.), true));
+        assert!(sent(&down, ViewportCommand::StartDrag));
+    }
 }

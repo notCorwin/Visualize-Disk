@@ -1947,8 +1947,8 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.ui_root(ui);
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.ui_root(ui, Some(frame));
     }
 }
 
@@ -1999,12 +1999,21 @@ fn native_options(mode: StartupRenderer) -> eframe::Result<eframe::NativeOptions
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/AppIcon.png"))
         .map_err(|error| eframe::Error::AppCreation(Box::new(error)))?;
     let options = eframe::NativeOptions::default();
+    let viewport = egui::ViewportBuilder::default()
+        .with_icon(icon)
+        .with_inner_size([1180.0, 780.0])
+        .with_min_inner_size([860.0, 560.0])
+        .with_maximized(true);
+    // Keep the titled NSWindow and its standard controls, with the app's
+    // toolbar providing the background and the only visible window title.
+    #[cfg(target_os = "macos")]
+    let viewport = viewport
+        .with_fullsize_content_view(true)
+        .with_titlebar_shown(false)
+        .with_title_shown(false)
+        .with_titlebar_buttons_shown(true);
     Ok(eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_icon(icon)
-            .with_inner_size([1180.0, 780.0])
-            .with_min_inner_size([860.0, 560.0])
-            .with_maximized(true),
+        viewport,
         renderer: match mode {
             StartupRenderer::Glow => eframe::Renderer::Glow,
             #[cfg(target_os = "macos")]
@@ -2143,7 +2152,7 @@ mod tests {
     }
 
     fn run_frame(app: &mut App, ctx: &egui::Context, raw: egui::RawInput) {
-        let mut output = ctx.run_ui(raw, |ui| app.ui_root(ui));
+        let mut output = ctx.run_ui(raw, |ui| app.ui_root(ui, None));
         output.textures_delta.clear();
     }
 
@@ -2201,7 +2210,7 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let mut output = ctx.run_ui(input, |ui| app.ui_root(ui));
+            let mut output = ctx.run_ui(input, |ui| app.ui_root(ui, None));
             output.textures_delta.clear();
             (app.canvas_rect.unwrap(), output.shapes)
         };
