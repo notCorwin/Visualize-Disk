@@ -150,6 +150,7 @@ pub enum ScanStreamEvent {
     },
     Batch(ScanBatch),
     Finished(ScanBatch),
+    Failed(String),
 }
 
 const STREAM_FIRST_FLUSH_DELAY: Duration = Duration::from_millis(40);
@@ -401,6 +402,44 @@ fn compare_scanned_paths(a: &Path, b: &Path) -> std::cmp::Ordering {
     a.len().cmp(&b.len())
 }
 
+/// The first preview should appear quickly. Later batches are rate limited
+/// so the renderer can keep up with traversal on a large disk.
+enum FlushPhase {
+    First(Instant),
+    Periodic(Instant),
+}
+
+struct BatchSchedule {
+    phase: FlushPhase,
+    directories: usize,
+}
+
+impl BatchSchedule {
+    fn new(started: Instant) -> Self {
+        Self {
+            phase: FlushPhase::First(started + STREAM_FIRST_FLUSH_DELAY),
+            directories: 0,
+        }
+    }
+
+    fn directory_scanned(&mut self, files: usize, now: Instant) -> bool {
+        self.directories += 1;
+        let ready = match self.phase {
+            FlushPhase::First(deadline) => {
+                files > 0 && (files >= 64 || self.directories >= 4 || now >= deadline)
+            }
+            FlushPhase::Periodic(deadline) => {
+                (self.directories >= 8 || files >= 256) && now >= deadline
+            }
+        };
+        if ready {
+            self.phase = FlushPhase::Periodic(now + STREAM_FLUSH_INTERVAL);
+            self.directories = 0;
+        }
+        ready
+    }
+}
+
 struct TraversalState {
     visited: HashSet<DirectoryIdentity>,
     files: Vec<FileEntry>,
@@ -409,9 +448,7 @@ struct TraversalState {
     logged_errors: HashSet<String>,
     deferred_data: Option<PendingDirectory>,
     root_failure: Option<String>,
-    last_flush: Instant,
-    dirs_since_flush: usize,
-    flushed_any: bool,
+    batches: BatchSchedule,
 }
 
 impl Default for TraversalState {
@@ -436,9 +473,7 @@ impl TraversalState {
             logged_errors: HashSet::new(),
             deferred_data: None,
             root_failure: None,
-            last_flush: started,
-            dirs_since_flush: 0,
-            flushed_any: false,
+            batches: BatchSchedule::new(started),
         }
     }
 }
@@ -547,21 +582,9 @@ impl Traversal<'_> {
 
                 let mut batch = None;
                 if let Some(sink) = self.stream {
-                    state.dirs_since_flush += 1;
-                    let first_ready = !state.flushed_any
-                        && !state.files.is_empty()
-                        && (state.files.len() >= 64
-                            || state.dirs_since_flush >= 4
-                            || state.last_flush.elapsed() >= STREAM_FIRST_FLUSH_DELAY);
-                    let next_ready = state.flushed_any
-                        && (!state.files.is_empty() || !state.directories.is_empty())
-                        && (state.dirs_since_flush >= 8 || state.files.len() >= 256)
-                        && state.last_flush.elapsed() >= STREAM_FLUSH_INTERVAL;
-                    if first_ready || next_ready {
+                    let files = state.files.len();
+                    if state.batches.directory_scanned(files, Instant::now()) {
                         let prog = *self.progress.lock().unwrap_or_else(|e| e.into_inner());
-                        state.flushed_any = true;
-                        state.last_flush = Instant::now();
-                        state.dirs_since_flush = 0;
                         batch = Some(ScanBatch {
                             directories: std::mem::take(&mut state.directories),
                             files: std::mem::take(&mut state.files),
@@ -2180,6 +2203,31 @@ mod tests {
     }
 
     #[test]
+    fn streaming_batches_switch_from_fast_preview_to_rate_limited_updates() {
+        let start = Instant::now();
+        let mut schedule = BatchSchedule::new(start);
+        let first = start + STREAM_FIRST_FLUSH_DELAY;
+        assert!(!schedule.directory_scanned(0, first));
+        assert!(schedule.directory_scanned(1, first));
+        assert!(!schedule.directory_scanned(256, first));
+        let second = first + STREAM_FLUSH_INTERVAL;
+        assert!(schedule.directory_scanned(256, second));
+        let third = second + STREAM_FLUSH_INTERVAL;
+        for _ in 0..7 {
+            assert!(!schedule.directory_scanned(1, third));
+        }
+        assert!(schedule.directory_scanned(1, third));
+
+        let mut schedule = BatchSchedule::new(start);
+        assert!(schedule.directory_scanned(64, start));
+        let mut schedule = BatchSchedule::new(start);
+        for _ in 0..3 {
+            assert!(!schedule.directory_scanned(1, start));
+        }
+        assert!(schedule.directory_scanned(1, start));
+    }
+
+    #[test]
     fn streaming_scan_produces_same_files_and_bytes_as_full_scan() {
         let temp = Temp::new();
         for dir in 0..8 {
@@ -2226,6 +2274,7 @@ mod tests {
                     streamed_files.extend(batch.files);
                     finished = true;
                 }
+                ScanStreamEvent::Failed(error) => panic!("unexpected scan failure: {error}"),
             }
         }
         assert!(started && finished);

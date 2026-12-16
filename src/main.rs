@@ -7,14 +7,18 @@ mod permission;
 mod platform;
 mod render;
 mod scan;
+mod scan_session;
 mod scene;
 mod treemap;
 mod ui;
 mod watcher;
+mod worker;
 
+use scan_session::{ScanInterruption, ScanState, ScanUpdate};
 use ui::configure;
 #[cfg(test)]
 use ui::tooltip_size;
+use worker::{SceneWorker, WorkId, WorkerCmd, WorkerEvent};
 
 #[cfg(test)]
 use eframe::egui::Pos2;
@@ -23,14 +27,10 @@ use eframe::egui::{self, Color32, Rect, Vec2};
 use eframe::egui::{FontId, RichText};
 use scene::{LayoutMode, NodeId, TileInfo};
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::HashMap,
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc,
-    },
+    sync::{Arc, OnceLock, mpsc},
     time::{Duration, Instant},
 };
 
@@ -45,7 +45,6 @@ const PALETTE: [Color32; PALETTE_LEN] = [
 ];
 const FILE_VALUE_STEPS: [f32; PALETTE_LEN] = [0.90, 0.96, 1.02, 1.08];
 
-const WATCH_DEBOUNCE: Duration = Duration::from_millis(180);
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(120);
 
 fn render_trace_enabled() -> bool {
@@ -194,813 +193,6 @@ impl SceneStats {
     }
 }
 
-enum WorkerCmd {
-    LoadScan {
-        generation: u64,
-        scan: scan::ScanResult,
-        bounds: treemap::Rect,
-        physical_size: [usize; 2],
-        reconcile: bool,
-        mode: LayoutMode,
-    },
-    StartStream {
-        generation: u64,
-        root: PathBuf,
-        real_root: PathBuf,
-        root_identity: scan::FileIdentity,
-        physical_size: [usize; 2],
-    },
-    StreamBatch {
-        generation: u64,
-        batch: scan::ScanBatch,
-        bounds: treemap::Rect,
-        physical_size: [usize; 2],
-        finished: bool,
-        mode: LayoutMode,
-    },
-    SetLayoutMode {
-        generation: u64,
-        mode: LayoutMode,
-    },
-    Resize {
-        generation: u64,
-        physical_size: [usize; 2],
-    },
-    RemoveFile {
-        generation: u64,
-        path: PathBuf,
-        identity: scan::FileIdentity,
-    },
-    RemoveDirectory {
-        generation: u64,
-        path: PathBuf,
-        identity: scan::FileIdentity,
-    },
-    WatchEvents {
-        generation: u64,
-        events: Vec<watcher::WatchEvent>,
-    },
-    Shutdown,
-}
-
-enum WorkerEvent {
-    FullFrame {
-        generation: u64,
-        bounds: treemap::Rect,
-        patch: render::RasterPatch,
-        tiles: HashMap<NodeId, TileInfo>,
-        regions: Vec<scene::DirectoryRegion>,
-        stats: SceneStats,
-        new_root: bool,
-        mode: LayoutMode,
-    },
-    Resized {
-        generation: u64,
-        patch: render::RasterPatch,
-        tiles: HashMap<NodeId, TileInfo>,
-        regions: Vec<scene::DirectoryRegion>,
-    },
-    Patch {
-        generation: u64,
-        patches: Vec<render::RasterPatch>,
-        removed_ids: Vec<NodeId>,
-        upserted_tiles: Vec<TileInfo>,
-        regions: Option<Vec<scene::DirectoryRegion>>,
-        stats: SceneStats,
-    },
-    StreamFinished {
-        generation: u64,
-        stats: SceneStats,
-    },
-    RootChanged {
-        generation: u64,
-    },
-    Idle {
-        generation: u64,
-    },
-}
-
-struct CachedLayout {
-    tree: scene::LayoutTree,
-    pending_dirty: BTreeSet<usize>,
-    pending_streaming: bool,
-    pending_resize: bool,
-}
-
-#[derive(Default)]
-struct ModeLayouts {
-    active_mode: LayoutMode,
-    size: Option<CachedLayout>,
-    file_count: Option<CachedLayout>,
-}
-
-impl ModeLayouts {
-    fn clear(&mut self) {
-        self.size = None;
-        self.file_count = None;
-    }
-
-    fn slot(&self, mode: LayoutMode) -> &Option<CachedLayout> {
-        match mode {
-            LayoutMode::Size => &self.size,
-            LayoutMode::FileCount => &self.file_count,
-        }
-    }
-
-    fn slot_mut(&mut self, mode: LayoutMode) -> &mut Option<CachedLayout> {
-        match mode {
-            LayoutMode::Size => &mut self.size,
-            LayoutMode::FileCount => &mut self.file_count,
-        }
-    }
-
-    fn other_mode(mode: LayoutMode) -> LayoutMode {
-        match mode {
-            LayoutMode::Size => LayoutMode::FileCount,
-            LayoutMode::FileCount => LayoutMode::Size,
-        }
-    }
-
-    fn active(&self) -> Option<&scene::LayoutTree> {
-        self.slot(self.active_mode).as_ref().map(|c| &c.tree)
-    }
-
-    fn active_mut(&mut self) -> Option<&mut scene::LayoutTree> {
-        self.slot_mut(self.active_mode)
-            .as_mut()
-            .map(|c| &mut c.tree)
-    }
-
-    fn set_active(&mut self, tree: scene::LayoutTree) {
-        let mode = tree.mode;
-        self.active_mode = mode;
-        *self.slot_mut(mode) = Some(CachedLayout {
-            tree,
-            pending_dirty: BTreeSet::new(),
-            pending_streaming: false,
-            pending_resize: false,
-        });
-    }
-
-    fn mark_inactive_dirty(&mut self, dirty: &[usize], streaming: bool) {
-        if dirty.is_empty() {
-            return;
-        }
-        let other = Self::other_mode(self.active_mode);
-        if let Some(cached) = self.slot_mut(other).as_mut() {
-            cached.pending_dirty.extend(dirty.iter().copied());
-            cached.pending_streaming |= streaming;
-        }
-    }
-
-    fn mark_inactive_resized(&mut self) {
-        let other = Self::other_mode(self.active_mode);
-        if let Some(cached) = self.slot_mut(other).as_mut() {
-            cached.pending_resize = true;
-        }
-    }
-}
-
-struct SceneWorker {
-    tx: mpsc::Sender<WorkerCmd>,
-    rx: mpsc::Receiver<WorkerEvent>,
-    token: Arc<AtomicU64>,
-    cancel: Arc<AtomicBool>,
-}
-
-impl SceneWorker {
-    fn spawn(wake: Arc<dyn Fn() + Send + Sync>, use_metal: bool) -> Self {
-        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
-        let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
-        let token = Arc::new(AtomicU64::new(1));
-        let cancel = Arc::new(AtomicBool::new(false));
-        let worker_token = token.clone();
-        let worker_cancel = cancel.clone();
-
-        std::thread::spawn(move || {
-            let mut scene_tree: Option<scene::SceneTree> = None;
-            let mut layouts = ModeLayouts::default();
-            let mut physical_size = [1usize, 1usize];
-
-            let make_stats = |s: &scene::SceneTree| SceneStats {
-                root: s.root.clone(),
-                real_root: s.real_root.clone(),
-                total_files: s.total_files(),
-                leaf_files: s.leaf_files(),
-                total_bytes: s.total_bytes(),
-                skipped: s.skipped,
-                errors: s.errors.clone(),
-                elapsed: s.elapsed,
-            };
-
-            let emit_idle = |generation: u64, evt_tx: &mpsc::Sender<WorkerEvent>| {
-                let _ = evt_tx.send(WorkerEvent::Idle { generation });
-                wake();
-            };
-
-            let raster_frame = |s: &scene::SceneTree,
-                                layout: &scene::LayoutTree,
-                                size,
-                                generation,
-                                new_root| {
-                let patch = {
-                    let _timer = RenderTimer::start("full-raster-preparation");
-                    layout.raster_full_for_backend(size, &worker_token, generation, use_metal)?
-                };
-                let tiles = layout.collect_visible_tiles(s);
-                Some(WorkerEvent::FullFrame {
-                    generation,
-                    bounds: layout.bounds,
-                    patch,
-                    tiles,
-                    regions: layout.directory_regions(s),
-                    stats: make_stats(s),
-                    new_root,
-                    mode: layout.mode,
-                })
-            };
-
-            let build_frame = |s: &scene::SceneTree, bounds, size, mode, generation, new_root| {
-                let px = render::logical_pixel_size(bounds, size);
-                let layout = {
-                    let _timer = RenderTimer::start("full-layout");
-                    scene::LayoutTree::build(s, bounds, px, mode, &worker_token, generation)?
-                };
-                let event = raster_frame(s, &layout, size, generation, new_root)?;
-                Some((layout, event))
-            };
-
-            let emit_dirty = |s: &scene::SceneTree,
-                              l: &mut scene::LayoutTree,
-                              dirty: &[usize],
-                              generation: u64,
-                              phys: [usize; 2],
-                              evt_tx: &mpsc::Sender<WorkerEvent>| {
-                if dirty.is_empty() {
-                    emit_idle(generation, evt_tx);
-                    return;
-                }
-                let px = render::logical_pixel_size(l.bounds, phys);
-                let Some(diff) = l.apply_dirty(s, dirty, px, &worker_token, generation) else {
-                    return;
-                };
-                let patches = if diff.dirty_rects.is_empty() {
-                    Vec::new()
-                } else {
-                    let Some(patches) = l.raster_dirty_for_backend(
-                        &diff.dirty_rects,
-                        phys,
-                        &worker_token,
-                        generation,
-                        use_metal,
-                    ) else {
-                        return;
-                    };
-                    patches
-                };
-                let _ = evt_tx.send(WorkerEvent::Patch {
-                    generation,
-                    patches,
-                    removed_ids: diff.removed_ids,
-                    upserted_tiles: diff.upserted_tiles,
-                    regions: Some(l.directory_regions(s)),
-                    stats: make_stats(s),
-                });
-                wake();
-            };
-
-            while let Ok(cmd) = cmd_rx.recv() {
-                let _timer = match &cmd {
-                    WorkerCmd::LoadScan { .. } => Some("worker-scan-result"),
-                    WorkerCmd::StreamBatch { finished: true, .. } => Some("worker-final-batch"),
-                    WorkerCmd::StreamBatch { .. } => Some("worker-stream-batch"),
-                    WorkerCmd::SetLayoutMode { .. } => Some("worker-mode"),
-                    WorkerCmd::Resize { .. } => Some("worker-resize"),
-                    WorkerCmd::RemoveFile { .. }
-                    | WorkerCmd::RemoveDirectory { .. }
-                    | WorkerCmd::WatchEvents { .. } => Some("worker-dirty"),
-                    WorkerCmd::StartStream { .. } | WorkerCmd::Shutdown => None,
-                }
-                .and_then(RenderTimer::start);
-                match cmd {
-                    WorkerCmd::Shutdown => break,
-                    WorkerCmd::LoadScan {
-                        generation,
-                        scan,
-                        bounds,
-                        physical_size: phys,
-                        reconcile,
-                        mode,
-                    } => {
-                        if worker_token.load(Ordering::Relaxed) != generation {
-                            continue;
-                        }
-                        let next_size = render::capped_size(phys);
-                        let same_root = reconcile
-                            && scene_tree.as_ref().is_some_and(|s| s.root == scan.root)
-                            && layouts.active().is_some_and(|l| l.bounds == bounds);
-                        if same_root {
-                            if next_size != physical_size {
-                                physical_size = next_size;
-                                layouts.mark_inactive_resized();
-                            }
-                            if let Some(s) = scene_tree.as_mut()
-                                && let Some(dirty) = s.reconcile_scan(scan)
-                            {
-                                layouts.mark_inactive_dirty(&dirty, false);
-                                if dirty.is_empty() {
-                                    // A rescan can change elapsed time and errors without moving a tile.
-                                    let _ = evt_tx.send(WorkerEvent::Patch {
-                                        generation,
-                                        patches: Vec::new(),
-                                        removed_ids: Vec::new(),
-                                        upserted_tiles: Vec::new(),
-                                        regions: None,
-                                        stats: make_stats(s),
-                                    });
-                                    wake();
-                                } else if let Some(l) = layouts.active_mut() {
-                                    emit_dirty(s, l, &dirty, generation, physical_size, &evt_tx);
-                                } else {
-                                    emit_idle(generation, &evt_tx);
-                                }
-                            } else {
-                                emit_idle(generation, &evt_tx);
-                            }
-                            continue;
-                        }
-
-                        physical_size = next_size;
-                        let tree = scene::SceneTree::from_scan(scan);
-                        let Some((layout, event)) =
-                            build_frame(&tree, bounds, physical_size, mode, generation, true)
-                        else {
-                            continue;
-                        };
-                        scene_tree = Some(tree);
-                        layouts.clear();
-                        layouts.set_active(layout);
-                        let _ = evt_tx.send(event);
-                        wake();
-                    }
-                    WorkerCmd::StartStream {
-                        generation,
-                        root,
-                        real_root,
-                        root_identity,
-                        physical_size: phys,
-                    } => {
-                        if worker_token.load(Ordering::Relaxed) != generation {
-                            continue;
-                        }
-                        physical_size = render::stream_preview_size(phys);
-                        scene_tree = Some(scene::SceneTree::empty_for_stream(
-                            root,
-                            real_root,
-                            root_identity,
-                        ));
-                        layouts.clear();
-                    }
-                    WorkerCmd::StreamBatch {
-                        generation,
-                        batch,
-                        bounds,
-                        physical_size: phys,
-                        finished,
-                        mode,
-                    } => {
-                        if worker_token.load(Ordering::Relaxed) != generation {
-                            continue;
-                        }
-                        let Some(s) = scene_tree.as_mut() else {
-                            emit_idle(generation, &evt_tx);
-                            continue;
-                        };
-                        let full_physical_size = render::capped_size(phys);
-                        let dirty = s.apply_stream_batch(batch);
-                        if layouts.active().is_none() {
-                            if !finished && s.total_files() == 0 {
-                                emit_idle(generation, &evt_tx);
-                                continue;
-                            }
-                            physical_size = if finished {
-                                full_physical_size
-                            } else {
-                                render::stream_preview_size(phys)
-                            };
-                            let Some((layout, event)) =
-                                build_frame(s, bounds, physical_size, mode, generation, false)
-                            else {
-                                continue;
-                            };
-                            layouts.set_active(layout);
-                            let _ = evt_tx.send(event);
-                            if finished {
-                                let _ = evt_tx.send(WorkerEvent::StreamFinished {
-                                    generation,
-                                    stats: make_stats(s),
-                                });
-                            }
-                            wake();
-                            continue;
-                        }
-
-                        layouts.mark_inactive_dirty(&dirty, true);
-                        let upgrading_to_full = finished && physical_size != full_physical_size;
-                        if upgrading_to_full {
-                            layouts.mark_inactive_resized();
-                        }
-                        if let Some(l) = layouts.active_mut() {
-                            if upgrading_to_full {
-                                physical_size = full_physical_size;
-                                let full_px = render::logical_pixel_size(l.bounds, physical_size);
-                                let diff = if !dirty.is_empty() {
-                                    let Some(diff) = l.apply_dirty_streaming(
-                                        s,
-                                        &dirty,
-                                        full_px,
-                                        &worker_token,
-                                        generation,
-                                    ) else {
-                                        continue;
-                                    };
-                                    let _ =
-                                        l.apply_dirty(s, &[0], full_px, &worker_token, generation);
-                                    Some(diff)
-                                } else {
-                                    let _ =
-                                        l.apply_dirty(s, &[0], full_px, &worker_token, generation);
-                                    None
-                                };
-                                let Some(patch) = l.raster_full_for_backend(
-                                    physical_size,
-                                    &worker_token,
-                                    generation,
-                                    use_metal,
-                                ) else {
-                                    continue;
-                                };
-                                let tiles = l.collect_visible_tiles(s);
-                                let _ = evt_tx.send(WorkerEvent::Resized {
-                                    generation,
-                                    patch,
-                                    tiles,
-                                    regions: l.directory_regions(s),
-                                });
-                                if let Some(diff) = diff {
-                                    let _ = evt_tx.send(WorkerEvent::Patch {
-                                        generation,
-                                        patches: Vec::new(),
-                                        removed_ids: diff.removed_ids,
-                                        upserted_tiles: Vec::new(),
-                                        regions: None,
-                                        stats: make_stats(s),
-                                    });
-                                }
-                                wake();
-                            } else if !dirty.is_empty() {
-                                let px = render::logical_pixel_size(l.bounds, physical_size);
-                                let Some(diff) = l.apply_dirty_streaming(
-                                    s,
-                                    &dirty,
-                                    px,
-                                    &worker_token,
-                                    generation,
-                                ) else {
-                                    continue;
-                                };
-                                let patches = if diff.dirty_rects.is_empty() {
-                                    Vec::new()
-                                } else {
-                                    let Some(patches) = l.raster_dirty_for_backend(
-                                        &diff.dirty_rects,
-                                        physical_size,
-                                        &worker_token,
-                                        generation,
-                                        use_metal,
-                                    ) else {
-                                        continue;
-                                    };
-                                    patches
-                                };
-                                let _ = evt_tx.send(WorkerEvent::Patch {
-                                    generation,
-                                    patches,
-                                    removed_ids: diff.removed_ids,
-                                    upserted_tiles: diff.upserted_tiles,
-                                    regions: Some(l.directory_regions(s)),
-                                    stats: make_stats(s),
-                                });
-                                wake();
-                            } else if !finished {
-                                emit_idle(generation, &evt_tx);
-                            }
-                        }
-                        if finished && worker_token.load(Ordering::Relaxed) == generation {
-                            let _ = evt_tx.send(WorkerEvent::StreamFinished {
-                                generation,
-                                stats: make_stats(s),
-                            });
-                            wake();
-                        }
-                    }
-                    WorkerCmd::SetLayoutMode { generation, mode } => {
-                        if worker_token.load(Ordering::Relaxed) != generation {
-                            continue;
-                        }
-                        let (Some(s), Some(active_bounds)) =
-                            (scene_tree.as_ref(), layouts.active().map(|l| l.bounds))
-                        else {
-                            emit_idle(generation, &evt_tx);
-                            continue;
-                        };
-                        if layouts.active_mode == mode {
-                            emit_idle(generation, &evt_tx);
-                            continue;
-                        }
-                        let event = if layouts.slot(mode).is_some() {
-                            let cached = layouts
-                                .slot_mut(mode)
-                                .as_mut()
-                                .expect("checked cached layout exists");
-                            let target_px =
-                                render::logical_pixel_size(cached.tree.bounds, physical_size);
-                            let mut ok = true;
-                            if !cached.pending_dirty.is_empty() {
-                                let dirty: Vec<usize> =
-                                    cached.pending_dirty.iter().copied().collect();
-                                let applied = if cached.pending_streaming {
-                                    cached.tree.apply_dirty_streaming(
-                                        s,
-                                        &dirty,
-                                        target_px,
-                                        &worker_token,
-                                        generation,
-                                    )
-                                } else {
-                                    cached.tree.apply_dirty(
-                                        s,
-                                        &dirty,
-                                        target_px,
-                                        &worker_token,
-                                        generation,
-                                    )
-                                };
-                                if applied.is_some() {
-                                    cached.pending_dirty.clear();
-                                    cached.pending_streaming = false;
-                                } else {
-                                    ok = false;
-                                }
-                            }
-                            if ok
-                                && (cached.pending_resize
-                                    || (cached.tree.pixel_size - target_px).abs() > f32::EPSILON)
-                            {
-                                if cached
-                                    .tree
-                                    .apply_dirty(s, &[0], target_px, &worker_token, generation)
-                                    .is_some()
-                                {
-                                    cached.pending_resize = false;
-                                } else {
-                                    ok = false;
-                                }
-                            }
-                            if !ok {
-                                continue;
-                            }
-                            let Some(event) =
-                                raster_frame(s, &cached.tree, physical_size, generation, false)
-                            else {
-                                continue;
-                            };
-                            layouts.active_mode = mode;
-                            event
-                        } else {
-                            let Some((layout, event)) = build_frame(
-                                s,
-                                active_bounds,
-                                physical_size,
-                                mode,
-                                generation,
-                                false,
-                            ) else {
-                                continue;
-                            };
-                            layouts.set_active(layout);
-                            event
-                        };
-                        let _ = evt_tx.send(event);
-                        wake();
-                    }
-                    WorkerCmd::Resize {
-                        generation,
-                        physical_size: phys,
-                    } => {
-                        if worker_token.load(Ordering::Relaxed) != generation {
-                            continue;
-                        }
-                        let Some(s) = scene_tree.as_ref() else {
-                            continue;
-                        };
-                        if layouts.active().is_none() {
-                            continue;
-                        }
-                        let next_size = render::capped_size(phys);
-                        if next_size == physical_size {
-                            emit_idle(generation, &evt_tx);
-                            continue;
-                        }
-                        physical_size = next_size;
-                        layouts.mark_inactive_resized();
-                        let Some(l) = layouts.active_mut() else {
-                            continue;
-                        };
-                        let next_px = render::logical_pixel_size(l.bounds, physical_size);
-                        if l.apply_dirty(s, &[0], next_px, &worker_token, generation)
-                            .is_none()
-                        {
-                            continue;
-                        }
-                        let Some(patch) = l.raster_full_for_backend(
-                            physical_size,
-                            &worker_token,
-                            generation,
-                            use_metal,
-                        ) else {
-                            continue;
-                        };
-                        let tiles = l.collect_visible_tiles(s);
-                        let _ = evt_tx.send(WorkerEvent::Resized {
-                            generation,
-                            patch,
-                            tiles,
-                            regions: l.directory_regions(s),
-                        });
-                        wake();
-                    }
-                    WorkerCmd::RemoveFile {
-                        generation,
-                        path,
-                        identity,
-                    } => {
-                        if worker_token.load(Ordering::Relaxed) != generation {
-                            continue;
-                        }
-                        let Some(s) = scene_tree.as_mut() else {
-                            continue;
-                        };
-                        if layouts.active().is_none() {
-                            continue;
-                        }
-                        let dirty = s.remove_file(&path, identity);
-                        layouts.mark_inactive_dirty(&dirty, false);
-                        if let Some(l) = layouts.active_mut() {
-                            emit_dirty(s, l, &dirty, generation, physical_size, &evt_tx);
-                        }
-                    }
-                    WorkerCmd::RemoveDirectory {
-                        generation,
-                        path,
-                        identity,
-                    } => {
-                        if worker_token.load(Ordering::Relaxed) != generation {
-                            continue;
-                        }
-                        let Some(s) = scene_tree.as_mut() else {
-                            continue;
-                        };
-                        if layouts.active().is_none() {
-                            continue;
-                        }
-                        let dirty = s.remove_directory(&path, identity);
-                        layouts.mark_inactive_dirty(&dirty, false);
-                        if let Some(l) = layouts.active_mut() {
-                            emit_dirty(s, l, &dirty, generation, physical_size, &evt_tx);
-                        }
-                    }
-                    WorkerCmd::WatchEvents { generation, events } => {
-                        if worker_token.load(Ordering::Relaxed) != generation {
-                            continue;
-                        }
-                        let Some(s) = scene_tree.as_mut() else {
-                            continue;
-                        };
-                        if layouts.active().is_none() {
-                            continue;
-                        }
-                        if events
-                            .iter()
-                            .any(|e| matches!(e, watcher::WatchEvent::RootChanged))
-                        {
-                            let _ = evt_tx.send(WorkerEvent::RootChanged { generation });
-                            wake();
-                            continue;
-                        }
-
-                        // Collect unique directories to shallow-rescan, expanding
-                        // `RescanSubtree` and newly created subdirectories via BFS.
-                        let mut queue = VecDeque::new();
-                        let mut seen = BTreeSet::new();
-                        for event in events {
-                            match event {
-                                watcher::WatchEvent::DirtyDirs(dirs) => {
-                                    for d in dirs {
-                                        if d.starts_with(&s.root) && seen.insert(d.clone()) {
-                                            queue.push_back((d, false));
-                                        }
-                                    }
-                                }
-                                watcher::WatchEvent::RescanSubtree(dir) => {
-                                    if dir.starts_with(&s.root) && seen.insert(dir.clone()) {
-                                        queue.push_back((dir, true));
-                                    }
-                                }
-                                watcher::WatchEvent::RootChanged => {}
-                            }
-                        }
-
-                        let mut all_dirty = Vec::new();
-                        let root = s.root.clone();
-                        let real_root = s.real_root.clone();
-                        while let Some((dir_path, recurse_existing)) = queue.pop_front() {
-                            if worker_token.load(Ordering::Relaxed) != generation
-                                || worker_cancel.load(Ordering::Relaxed)
-                            {
-                                break;
-                            }
-                            let Ok(snapshot) = scan::scan_single_directory(
-                                &root,
-                                &real_root,
-                                &dir_path,
-                                &worker_cancel,
-                            ) else {
-                                break;
-                            };
-                            let existing_subdirs = if recurse_existing {
-                                snapshot
-                                    .as_ref()
-                                    .map(|snap| {
-                                        snap.subdirs
-                                            .iter()
-                                            .map(|(p, _)| p.clone())
-                                            .collect::<Vec<_>>()
-                                    })
-                                    .unwrap_or_default()
-                            } else {
-                                Vec::new()
-                            };
-                            let (dirty, new_subdirs) = s.apply_dir_snapshot(&dir_path, snapshot);
-                            all_dirty.extend(dirty);
-                            for sub in new_subdirs {
-                                if seen.insert(sub.clone()) {
-                                    queue.push_back((sub, true));
-                                }
-                            }
-                            for sub in existing_subdirs {
-                                if seen.insert(sub.clone()) {
-                                    queue.push_back((sub, true));
-                                }
-                            }
-                        }
-
-                        if worker_token.load(Ordering::Relaxed) == generation {
-                            layouts.mark_inactive_dirty(&all_dirty, false);
-                            if let Some(l) = layouts.active_mut() {
-                                emit_dirty(s, l, &all_dirty, generation, physical_size, &evt_tx);
-                            }
-                        }
-                    }
-                }
-            }
-        });
-
-        Self {
-            tx: cmd_tx,
-            rx: evt_rx,
-            token,
-            cancel,
-        }
-    }
-
-    fn bump_generation(&self) -> u64 {
-        self.token.fetch_add(1, Ordering::Relaxed) + 1
-    }
-
-    fn current_generation(&self) -> u64 {
-        self.token.load(Ordering::Relaxed)
-    }
-}
-
-impl Drop for SceneWorker {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-        self.bump_generation();
-        let _ = self.tx.send(WorkerCmd::Shutdown);
-    }
-}
-
 #[derive(Default)]
 enum MapRenderer {
     #[default]
@@ -1076,7 +268,17 @@ impl MapRenderer {
     }
 }
 
+// Partial maps survive cancellation for inspection. Only a completed map
+// can receive live updates or be used for a destructive file action.
+enum MapState {
+    Partial,
+    Complete,
+    Live(watcher::WatchSession),
+}
+
 struct UiScene {
+    state: MapState,
+    stats: SceneStats,
     generation: u64,
     mode: LayoutMode,
     bounds: treemap::Rect,
@@ -1087,29 +289,24 @@ struct UiScene {
     regions: Vec<scene::DirectoryRegion>,
 }
 
-enum ScanJobKind {
-    Full(mpsc::Receiver<Result<scan::ScanResult, String>>),
-    Streaming {
-        stream_rx: mpsc::Receiver<scan::ScanStreamEvent>,
-        done_rx: mpsc::Receiver<Result<(), String>>,
-        pending_start: Option<(PathBuf, PathBuf, scan::FileIdentity)>,
-        pending_batch: scan::ScanBatch,
-        stream_started_on_worker: bool,
-        finished_received: bool,
-        finish_dispatched: bool,
-        done_ok: bool,
-    },
-}
+impl UiScene {
+    fn complete(&self) -> bool {
+        match &self.state {
+            MapState::Partial => false,
+            MapState::Complete => true,
+            MapState::Live(watcher) => !watcher.root_changed(),
+        }
+    }
 
-struct ScanJob {
-    cancel: Arc<AtomicBool>,
-    progress: Arc<Mutex<scan::ScanProgress>>,
-    kind: ScanJobKind,
-}
-
-impl ScanJob {
-    fn is_streaming(&self) -> bool {
-        matches!(self.kind, ScanJobKind::Streaming { .. })
+    fn dispose(self) {
+        // Detach the native watcher now. Free the heavy map data off the UI thread.
+        defer_drop((
+            self.owners,
+            self.tiles,
+            self.regions,
+            self.texture,
+            self.stats,
+        ));
     }
 }
 
@@ -1117,246 +314,160 @@ struct TrashResult {
     generation: u64,
     path: PathBuf,
     identity: scan::FileIdentity,
-    is_folder: bool,
+    kind: file_actions::TargetKind,
     result: Result<(), String>,
 }
 
+#[derive(Default)]
 struct App {
-    access: permission::Access,
-    permission_rx: Option<mpsc::Receiver<permission::Access>>,
-    pending_scan: bool,
-    // A cancelled initial scan may leave an inspectable, incomplete map.
-    partial_scan: bool,
-    job: Option<ScanJob>,
-    pending_scan_result: Option<scan::ScanResult>,
-    stats: Option<SceneStats>,
+    scan: ScanState,
     worker: Option<SceneWorker>,
-    worker_busy: bool,
     ui_scene: Option<UiScene>,
     map_renderer: MapRenderer,
-    trace_stream_started: Option<Instant>,
     layout_mode: LayoutMode,
     pending_resize: Option<([usize; 2], Instant)>,
-    watcher: Option<watcher::FsWatcher>,
-    watch_rx: Option<mpsc::Receiver<watcher::WatchEvent>>,
-    pending_watch_events: Vec<watcher::WatchEvent>,
-    watch_flush_at: Option<Instant>,
     reveal_rx: Option<mpsc::Receiver<Result<(), String>>>,
     trash_rx: Option<mpsc::Receiver<TrashResult>>,
     selected: Option<NodeId>,
-    message: Option<String>,
-    action_notice: Option<String>,
     notice: Option<Notice>,
     show_errors: bool,
     canvas_rect: Option<Rect>,
     view: ui::ViewState,
 }
 
-impl Default for App {
-    fn default() -> Self {
-        Self {
-            access: permission::Access::Unverified,
-            permission_rx: None,
-            pending_scan: false,
-            partial_scan: false,
-            job: None,
-            pending_scan_result: None,
-            stats: None,
-            worker: None,
-            worker_busy: false,
-            ui_scene: None,
-            map_renderer: MapRenderer::default(),
-            trace_stream_started: None,
-            layout_mode: LayoutMode::default(),
-            pending_resize: None,
-            watcher: None,
-            watch_rx: None,
-            pending_watch_events: Vec::new(),
-            watch_flush_at: None,
-            reveal_rx: None,
-            trash_rx: None,
-            selected: None,
-            message: None,
-            action_notice: None,
-            notice: None,
-            show_errors: false,
-            canvas_rect: None,
-            view: ui::ViewState::default(),
-        }
-    }
-}
-
 impl App {
-    fn ensure_worker(&mut self, ctx: &egui::Context) -> &SceneWorker {
-        if self.worker.is_none() {
-            let ctx = ctx.clone();
-            self.worker = Some(SceneWorker::spawn(
-                Arc::new(move || ctx.request_repaint()),
-                self.map_renderer.uses_metal(),
-            ));
-        }
-        self.worker.as_ref().unwrap()
-    }
-
     fn start(&mut self) {
-        let (tx, rx) = mpsc::channel();
-        self.queue_permission_check(rx);
-        std::thread::spawn(move || {
-            let _ = tx.send(permission::check());
-        });
-    }
-
-    fn queue_permission_check(&mut self, rx: mpsc::Receiver<permission::Access>) {
-        if let Some(job) = self.job.take() {
-            job.cancel.store(true, Ordering::Relaxed);
-            defer_drop(job);
-        }
-        self.pending_scan = true;
-        self.access = permission::Access::Unverified;
-        self.permission_rx = Some(rx);
-        self.message = None;
+        self.scan.check();
         self.notice = None;
-    }
-
-    fn permission_result(&mut self, access: permission::Access) -> bool {
-        self.access = access;
-        self.permission_rx = None;
-        access == permission::Access::Granted && std::mem::take(&mut self.pending_scan)
-    }
-
-    fn is_streaming_scan(&self) -> bool {
-        self.job.as_ref().is_some_and(ScanJob::is_streaming)
     }
 
     fn launch_scan(&mut self, ctx: &egui::Context) {
-        if self.access != permission::Access::Granted {
+        if !matches!(self.scan, ScanState::Idle) {
             return;
         }
         self.notice = None;
-        if let Some(job) = self.job.take() {
-            job.cancel.store(true, Ordering::Relaxed);
-            defer_drop(job);
-        }
-        let cancel = Arc::new(AtomicBool::new(false));
-        let progress = Arc::new(Mutex::new(scan::ScanProgress::default()));
-        let streaming = self.stats.is_none() && self.ui_scene.is_none();
-        self.trace_stream_started = (streaming && render_trace_enabled()).then(Instant::now);
-        if streaming {
-            let (stream_tx, stream_rx) = mpsc::channel();
-            let (done_tx, done_rx) = mpsc::channel();
-            let (c, stats) = (cancel.clone(), progress.clone());
-            let wake_ctx = ctx.clone();
-            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wake_ctx.request_repaint());
-            std::thread::spawn(move || {
-                let result = platform::scan_root()
-                    .and_then(|root| scan::scan_streaming(root, c, stats, stream_tx, wake));
-                let _ = done_tx.send(result);
-            });
-            self.job = Some(ScanJob {
-                cancel,
-                progress,
-                kind: ScanJobKind::Streaming {
-                    stream_rx,
-                    done_rx,
-                    pending_start: None,
-                    pending_batch: scan::ScanBatch::default(),
-                    stream_started_on_worker: false,
-                    finished_received: false,
-                    finish_dispatched: false,
-                    done_ok: false,
-                },
-            });
-        } else {
-            let (tx, rx) = mpsc::channel();
-            let (c, stats) = (cancel.clone(), progress.clone());
-            std::thread::spawn(move || {
-                let result = platform::scan_root().and_then(|root| scan::scan(root, c, stats));
-                let _ = tx.send(result);
-            });
-            self.job = Some(ScanJob {
-                cancel,
-                progress,
-                kind: ScanJobKind::Full(rx),
-            });
-        }
-        self.message = None;
+        let ctx = ctx.clone();
+        self.scan.launch(
+            self.ui_scene.is_none(),
+            Arc::new(move || ctx.request_repaint()),
+        );
     }
 
-    fn start_watcher(&mut self, root: PathBuf, real_root: PathBuf, ctx: &egui::Context) {
-        self.watcher = None;
-        self.watch_rx = None;
-        self.pending_watch_events.clear();
-        self.watch_flush_at = None;
-        let (tx, rx) = mpsc::channel();
-        let wake_ctx = ctx.clone();
-        if let Some(w) = watcher::FsWatcher::start(
-            root,
-            real_root,
-            tx,
-            Arc::new(move || wake_ctx.request_repaint()),
-        ) {
-            self.watcher = Some(w);
-            self.watch_rx = Some(rx);
+    fn stats(&self) -> Option<&SceneStats> {
+        self.ui_scene.as_ref().map(|s| &s.stats)
+    }
+
+    fn partial_map(&self) -> bool {
+        self.ui_scene.as_ref().is_some_and(|s| !s.complete())
+    }
+
+    fn worker_busy(&self) -> bool {
+        self.worker.as_ref().is_some_and(SceneWorker::busy)
+    }
+
+    fn can_rescan(&self) -> bool {
+        matches!(self.scan, ScanState::Idle) && self.trash_rx.is_none() && !self.worker_busy()
+    }
+
+    fn can_trash(&self) -> bool {
+        self.scan.access() == permission::Access::Granted
+            && self.trash_rx.is_none()
+            && self.ui_scene.as_ref().is_some_and(|scene| {
+                scene.complete()
+                    && self
+                        .worker
+                        .as_ref()
+                        .is_some_and(|worker| worker.current_generation() == scene.generation)
+            })
+    }
+
+    fn worker_failed(&mut self) {
+        self.worker = None;
+        self.pending_resize = None;
+        if let Some(scene) = &mut self.ui_scene {
+            scene.state = MapState::Partial;
+        }
+        if self.scan.access() == permission::Access::Granted {
+            self.scan = ScanState::Idle;
+        }
+        self.set_notice(Notice::new(
+            "绘图任务意外结束，请重新扫描。".into(),
+            NoticeKind::Error,
+        ));
+    }
+
+    fn submit(&mut self, cmd: WorkerCmd) -> Option<WorkId> {
+        match self.worker.as_mut()?.submit(cmd) {
+            Ok(work) => Some(work),
+            Err(()) => {
+                self.worker_failed();
+                None
+            }
         }
     }
 
-    fn submit_scan_result(
-        &mut self,
-        scan: scan::ScanResult,
-        viewport: ViewportKey,
-        ctx: &egui::Context,
-    ) {
-        let same_root = !self.partial_scan
-            && self.stats.as_ref().is_some_and(|s| s.root == scan.root)
-            && self.ui_scene.is_some();
-        let bounds = self
-            .ui_scene
-            .as_ref()
-            .filter(|_| same_root)
-            .map_or_else(|| viewport.bounds(), |u| u.bounds);
-        let physical_size = self
-            .ui_scene
-            .as_ref()
-            .filter(|_| same_root)
-            .map_or(viewport.physical_size, |u| u.physical_size);
-
-        if !same_root {
-            self.selected = None;
-            self.pending_resize = None;
-        }
+    fn advance_scan(&mut self, viewport: ViewportKey, ctx: &egui::Context) {
         let mode = self.layout_mode;
-        let worker = self.ensure_worker(ctx);
-        let generation = if same_root {
-            worker.current_generation()
-        } else {
-            worker.bump_generation()
-        };
-        let _ = worker.tx.send(WorkerCmd::LoadScan {
-            generation,
-            scan,
-            bounds,
-            physical_size,
-            reconcile: same_root,
-            mode,
+        let previous = self.ui_scene.as_ref();
+        let result = self.scan.advance(self.worker_busy(), |update| {
+            let cmd = match update {
+                ScanUpdate::Full(scan)
+                    if previous
+                        .is_some_and(|scene| scene.complete() && scene.stats.root == scan.root) =>
+                {
+                    WorkerCmd::Reconcile(scan)
+                }
+                ScanUpdate::Full(scan) => {
+                    self.selected = None;
+                    self.pending_resize = None;
+                    WorkerCmd::LoadScan {
+                        scan,
+                        viewport,
+                        mode,
+                    }
+                }
+                ScanUpdate::Stream { start, batch, kind } => WorkerCmd::StreamBatch {
+                    start,
+                    batch,
+                    kind,
+                    viewport,
+                    mode,
+                },
+            };
+            let worker = self.worker.get_or_insert_with(|| {
+                let ctx = ctx.clone();
+                SceneWorker::spawn(
+                    Arc::new(move || ctx.request_repaint()),
+                    self.map_renderer.uses_metal(),
+                    previous.map_or(0, |s| s.generation),
+                )
+            });
+            worker.submit(cmd)
         });
-        self.worker_busy = true;
+
+        match result {
+            Ok(()) => {}
+            Err(ScanInterruption::WorkerDisconnected) => self.worker_failed(),
+            Err(ScanInterruption::Failed(error)) => {
+                self.set_notice(Notice::new(error, NoticeKind::Error))
+            }
+            Err(ScanInterruption::Cancelled) => {
+                let message = if self.partial_map() {
+                    "已取消扫描，当前仅显示部分扫描结果。"
+                } else if self.ui_scene.is_some() {
+                    "已取消扫描，保留上次扫描结果。"
+                } else {
+                    "已取消扫描。"
+                };
+                self.set_notice(Notice::new(message.into(), NoticeKind::Info));
+            }
+        }
     }
 
     fn set_layout_mode(&mut self, mode: LayoutMode) {
-        if self.layout_mode == mode {
-            return;
-        }
-        self.layout_mode = mode;
-        if let Some(worker) = &self.worker
-            && worker
-                .tx
-                .send(WorkerCmd::SetLayoutMode {
-                    generation: worker.current_generation(),
-                    mode,
-                })
-                .is_ok()
-        {
-            self.worker_busy = true;
+        if self.layout_mode != mode {
+            self.layout_mode = mode;
+            self.submit(WorkerCmd::SetLayoutMode(mode));
         }
     }
 
@@ -1366,11 +477,7 @@ impl App {
     }
 
     fn trash_selected(&mut self, id: NodeId) {
-        if self.access != permission::Access::Granted
-            || self.trash_rx.is_some()
-            || self.is_streaming_scan()
-            || self.partial_scan
-        {
+        if !self.can_trash() {
             return;
         }
         let Some((generation, tile)) = self
@@ -1386,10 +493,8 @@ impl App {
         }
         let path = tile.path.clone();
         let identity = tile.identity;
-        let is_folder = tile.is_folder;
         let (tx, rx) = mpsc::channel();
         self.trash_rx = Some(rx);
-        self.action_notice = None;
         self.set_notice(Notice {
             text: format!("正在移到{}…", platform::TRASH_NAME),
             kind: NoticeKind::Info,
@@ -1402,7 +507,7 @@ impl App {
                 generation,
                 path,
                 identity,
-                is_folder,
+                kind: target_kind,
                 result,
             });
         });
@@ -1458,458 +563,259 @@ impl App {
         self.notice = Some(notice);
     }
 
-    fn collect_notices(&mut self) {
+    fn poll(&mut self, ctx: &egui::Context) {
         if self.notice.as_ref().is_some_and(Notice::expired) {
             self.notice = None;
         }
-        let success = self.action_notice.take();
-        if let Some(error) = self.message.take() {
+        if self.scan.poll_permission() {
+            self.launch_scan(ctx);
+        }
+        self.poll_actions();
+        self.poll_worker(ctx);
+    }
+
+    fn poll_actions(&mut self) {
+        if let Some(rx) = &self.reveal_rx {
+            let result = match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("文件管理器操作未完成，请重试。".into()))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                self.reveal_rx = None;
+                if let Err(error) = result {
+                    self.set_notice(Notice::new(error, NoticeKind::Error));
+                }
+            }
+        }
+        let Some(rx) = &self.trash_rx else { return };
+        let output = match rx.try_recv() {
+            Ok(output) => output,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.trash_rx = None;
+                self.set_notice(Notice::new(
+                    format!("{}操作未完成，请重新扫描后重试。", platform::TRASH_NAME),
+                    NoticeKind::Error,
+                ));
+                return;
+            }
+        };
+        self.trash_rx = None;
+        if let Err(error) = output.result {
             self.set_notice(Notice::new(error, NoticeKind::Error));
-        } else if let Some(success) = success {
-            self.set_notice(Notice::new(success, NoticeKind::Success));
+            return;
+        }
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(|w| w.current_generation() == output.generation)
+        {
+            self.submit(WorkerCmd::Remove {
+                path: output.path,
+                identity: output.identity,
+                kind: output.kind,
+            });
+        }
+        self.set_notice(Notice::new(
+            format!("已移到{}。", platform::TRASH_NAME),
+            NoticeKind::Success,
+        ));
+    }
+
+    fn poll_watcher(&mut self, ctx: &egui::Context) {
+        let ready = self.can_rescan();
+        let Some(UiScene {
+            state: MapState::Live(watch),
+            ..
+        }) = &mut self.ui_scene
+        else {
+            return;
+        };
+        match watch.poll(Instant::now(), ready) {
+            Some(watcher::WatchAction::RepaintAfter(delay)) => ctx.request_repaint_after(delay),
+            Some(watcher::WatchAction::Submit(updates)) => {
+                self.submit(WorkerCmd::WatchEvents(updates));
+            }
+            Some(watcher::WatchAction::Rescan) => {
+                // A replacement at the same path is still a different root.
+                if let Some(scene) = &mut self.ui_scene {
+                    scene.state = MapState::Partial;
+                }
+                self.launch_scan(ctx);
+            }
+            None => {}
         }
     }
 
-    fn poll(&mut self, ctx: &egui::Context) {
-        if let Some(rx) = &self.permission_rx {
-            match rx.try_recv() {
-                Ok(access) => {
-                    if self.permission_result(access) {
-                        self.launch_scan(ctx);
-                    }
-                }
+    fn poll_worker(&mut self, ctx: &egui::Context) {
+        while let Some(worker) = self.worker.as_mut() {
+            match worker.try_recv() {
+                Ok((id, event)) => self.apply_worker_event(id, event, ctx),
+                Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    self.permission_result(permission::Access::Unverified);
+                    self.worker_failed();
+                    break;
                 }
-                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        if let Some(rx) = &self.reveal_rx {
-            match rx.try_recv() {
-                Ok(result) => {
-                    self.reveal_rx = None;
-                    if let Err(error) = result {
-                        self.message = Some(error);
-                    }
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.reveal_rx = None;
-                    self.message = Some("文件管理器操作未完成，请重试。".into());
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-        }
-        let mut clear_job = false;
-        let mut cancel_notice: Option<String> = None;
-        let mut start_stream_cmd: Option<(PathBuf, PathBuf, scan::FileIdentity)> = None;
-        let mut dispatch_stream_batch: Option<(scan::ScanBatch, bool)> = None;
-        if let Some(job) = self.job.as_mut() {
-            match &mut job.kind {
-                ScanJobKind::Full(rx) => match rx.try_recv() {
-                    Ok(result) => {
-                        let cancelled = job.cancel.load(Ordering::Relaxed);
-                        clear_job = true;
-                        if cancelled {
-                            defer_drop(result);
-                            cancel_notice = Some("已取消扫描，保留上次扫描结果。".into());
+    }
+
+    fn apply_worker_event(&mut self, id: WorkId, event: WorkerEvent, ctx: &egui::Context) {
+        let generation = id.generation;
+        match event {
+            WorkerEvent::FullFrame {
+                bounds,
+                mut patch,
+                tiles,
+                regions,
+                stats,
+                mode,
+            } => {
+                let _timer = RenderTimer::start("ui-full-submit");
+                let owners = render::OwnerGrid::take_from_patch(bounds, &mut patch);
+                let physical_size = patch.size;
+                let first_frame = self.ui_scene.is_none();
+                let same_generation = self
+                    .ui_scene
+                    .as_ref()
+                    .is_some_and(|s| s.generation == generation);
+                let (texture, state) = match self.ui_scene.take() {
+                    Some(UiScene {
+                        physical_size: previous_size,
+                        mut texture,
+                        state,
+                        owners: previous_owners,
+                        tiles: previous_tiles,
+                        ..
+                    }) if same_generation
+                        || (previous_size == physical_size && self.map_renderer.uses_metal()) =>
+                    {
+                        defer_drop((previous_owners, previous_tiles));
+                        self.map_renderer.update(
+                            &mut texture,
+                            patch,
+                            previous_size != physical_size,
+                        );
+                        let state = if same_generation {
+                            state
                         } else {
-                            match result {
-                                Ok(data) => {
-                                    self.pending_scan_result = Some(data);
-                                }
-                                Err(e) => self.message = Some(e),
-                            }
-                        }
-                    }
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        clear_job = true;
-                        self.message = Some("扫描任务意外结束，请重新扫描。".into());
-                    }
-                    Err(mpsc::TryRecvError::Empty) => {}
-                },
-                ScanJobKind::Streaming {
-                    stream_rx,
-                    done_rx,
-                    pending_start,
-                    pending_batch,
-                    stream_started_on_worker,
-                    finished_received,
-                    finish_dispatched,
-                    done_ok,
-                } => {
-                    let drain_stream =
-                        |rx: &mpsc::Receiver<scan::ScanStreamEvent>,
-                         pending_start: &mut Option<(PathBuf, PathBuf, scan::FileIdentity)>,
-                         pending_batch: &mut scan::ScanBatch,
-                         finished_received: &mut bool| {
-                            while let Ok(evt) = rx.try_recv() {
-                                match evt {
-                                    scan::ScanStreamEvent::Started {
-                                        root,
-                                        real_root,
-                                        root_identity,
-                                    } => {
-                                        *pending_start = Some((root, real_root, root_identity));
-                                    }
-                                    scan::ScanStreamEvent::Batch(batch) => {
-                                        pending_batch.merge_from(batch);
-                                    }
-                                    scan::ScanStreamEvent::Finished(batch) => {
-                                        pending_batch.merge_from(batch);
-                                        *finished_received = true;
-                                    }
-                                }
-                            }
+                            MapState::Partial
                         };
-
-                    drain_stream(stream_rx, pending_start, pending_batch, finished_received);
-                    if !*done_ok {
-                        match done_rx.try_recv() {
-                            Ok(Ok(())) => {
-                                *done_ok = true;
-                                drain_stream(
-                                    stream_rx,
-                                    pending_start,
-                                    pending_batch,
-                                    finished_received,
-                                );
-                            }
-                            Ok(Err(e)) => {
-                                let cancelled = job.cancel.load(Ordering::Relaxed);
-                                clear_job = true;
-                                if cancelled {
-                                    if self.ui_scene.is_some() {
-                                        cancel_notice =
-                                            Some("已取消扫描，当前仅显示部分扫描结果。".into());
-                                    }
-                                } else {
-                                    self.message = Some(e);
-                                }
-                            }
-                            Err(mpsc::TryRecvError::Disconnected) => {
-                                clear_job = true;
-                                self.message = Some("扫描任务意外结束，请重新扫描。".into());
-                            }
-                            Err(mpsc::TryRecvError::Empty) => {}
-                        }
+                        (texture, state)
                     }
-
-                    if !clear_job && !self.worker_busy {
-                        if let Some(start) = pending_start.take() {
-                            start_stream_cmd = Some(start);
-                            *stream_started_on_worker = true;
+                    previous => {
+                        if let Some(previous) = previous {
+                            previous.dispose();
                         }
-                        if *stream_started_on_worker
-                            && !*finish_dispatched
-                            && (!pending_batch.is_empty() || *finished_received)
-                        {
-                            let batch = std::mem::take(pending_batch);
-                            let finished = *finished_received;
-                            if finished {
-                                *finish_dispatched = true;
-                            }
-                            dispatch_stream_batch = Some((batch, finished));
-                        }
-                        if *done_ok && (*finish_dispatched || !*finished_received) {
-                            clear_job = true;
-                        }
+                        (self.map_renderer.create(ctx, patch), MapState::Partial)
                     }
+                };
+                if first_frame && let Some(start) = self.scan.trace_start() {
+                    RenderTimer::report("first-map-submitted", start);
                 }
-            }
-        }
-        if clear_job {
-            self.job = None;
-        }
-        if let Some(text) = cancel_notice {
-            self.set_notice(Notice::new(text, NoticeKind::Info));
-        }
-        if start_stream_cmd.is_some() || dispatch_stream_batch.is_some() {
-            let canvas_size = self
-                .canvas_rect
-                .map(|r| r.size().max(Vec2::splat(1.0)))
-                .unwrap_or(Vec2::new(1156.0, 676.0));
-            let full_key = ViewportKey::new(canvas_size, ctx.pixels_per_point());
-            let bounds = self
-                .ui_scene
-                .as_ref()
-                .map_or_else(|| full_key.bounds(), |u| u.bounds);
-            let mode = self.layout_mode;
-            if start_stream_cmd.is_some() {
-                self.partial_scan = true;
-            }
-            let worker = self.ensure_worker(ctx);
-            if let Some((root, real_root, root_identity)) = start_stream_cmd {
-                let generation = worker.bump_generation();
-                let _ = worker.tx.send(WorkerCmd::StartStream {
+                self.selected = self
+                    .selected
+                    .filter(|id| same_generation && tiles.contains_key(id));
+                self.view.invalidate_tiles();
+                self.ui_scene = Some(UiScene {
+                    state,
+                    stats,
                     generation,
-                    root,
-                    real_root,
-                    root_identity,
-                    physical_size: full_key.physical_size,
-                });
-            }
-            if let Some((batch, finished)) = dispatch_stream_batch {
-                let generation = worker.current_generation();
-                let _ = worker.tx.send(WorkerCmd::StreamBatch {
-                    generation,
-                    batch,
-                    bounds,
-                    physical_size: full_key.physical_size,
-                    finished,
                     mode,
+                    bounds,
+                    physical_size,
+                    texture,
+                    owners,
+                    tiles,
+                    regions,
                 });
-                self.worker_busy = true;
             }
-        }
-        if let Some(rx) = &self.trash_rx {
-            match rx.try_recv() {
-                Ok(output) => {
-                    self.trash_rx = None;
-                    self.message = None;
-                    match output.result {
-                        Ok(()) => {
-                            if let Some(worker) = &self.worker
-                                && worker.current_generation() == output.generation
-                            {
-                                let cmd = if output.is_folder {
-                                    WorkerCmd::RemoveDirectory {
-                                        generation: output.generation,
-                                        path: output.path,
-                                        identity: output.identity,
-                                    }
-                                } else {
-                                    WorkerCmd::RemoveFile {
-                                        generation: output.generation,
-                                        path: output.path,
-                                        identity: output.identity,
-                                    }
-                                };
-                                let _ = worker.tx.send(cmd);
-                                self.worker_busy = true;
-                            }
-                            self.action_notice = Some(format!("已移到{}。", platform::TRASH_NAME));
-                        }
-                        Err(error) => self.message = Some(error),
+            WorkerEvent::Patch {
+                patches,
+                removed_ids,
+                upserted_tiles,
+                regions,
+                stats,
+            } => {
+                if let Some(scene) = self.ui_scene.as_mut()
+                    && scene.generation == generation
+                {
+                    let _timer = RenderTimer::start("ui-dirty-submit");
+                    scene.stats = stats;
+                    for patch in patches {
+                        scene.owners.apply_patch(&patch);
+                        self.map_renderer.update(&mut scene.texture, patch, false);
                     }
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.trash_rx = None;
-                    self.message = Some(format!(
-                        "{}操作未完成，请重新扫描后重试。",
-                        platform::TRASH_NAME
-                    ));
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-        }
-
-        // Drain FSEvents into debounce buffer.
-        if let Some(rx) = &self.watch_rx {
-            while let Ok(event) = rx.try_recv() {
-                self.pending_watch_events.push(event);
-                self.watch_flush_at = Some(Instant::now() + WATCH_DEBOUNCE);
-            }
-        }
-        if !self.pending_watch_events.is_empty()
-            && self.job.is_none()
-            && self.trash_rx.is_none()
-            && self
-                .watch_flush_at
-                .is_some_and(|deadline| Instant::now() >= deadline)
-        {
-            self.watch_flush_at = None;
-            let events = std::mem::take(&mut self.pending_watch_events);
-            if let Some(worker) = &self.worker {
-                let generation = worker.current_generation();
-                let _ = worker
-                    .tx
-                    .send(WorkerCmd::WatchEvents { generation, events });
-                self.worker_busy = true;
-            }
-        }
-
-        // Drain SceneWorker events and apply atomically to the UI frame.
-        let mut new_watch_root: Option<(PathBuf, PathBuf)> = None;
-        let mut need_rescan = false;
-        if let Some(worker) = &self.worker {
-            while let Ok(event) = worker.rx.try_recv() {
-                match event {
-                    WorkerEvent::FullFrame {
-                        generation,
-                        bounds,
-                        mut patch,
-                        tiles,
-                        regions,
-                        stats,
-                        new_root,
-                        mode,
-                    } => {
-                        if generation != worker.current_generation() {
-                            defer_drop((patch, tiles));
-                            continue;
+                    scene.regions = regions;
+                    let mut ranking_changed = !removed_ids.is_empty();
+                    for id in &removed_ids {
+                        scene.tiles.remove(id);
+                        if self.selected == Some(*id) {
+                            self.selected = None;
                         }
-                        self.worker_busy = false;
-                        let _timer = RenderTimer::start("ui-full-submit");
-                        let owners = render::OwnerGrid::take_from_patch(bounds, &mut patch);
-                        let physical_size = patch.size;
-                        let first_frame = self.ui_scene.is_none();
-                        let texture = match self.ui_scene.take() {
-                            Some(UiScene {
-                                physical_size: previous_size,
-                                mut texture,
-                                owners: previous_owners,
-                                tiles: previous_tiles,
-                                ..
-                            }) if previous_size == physical_size
-                                && self.map_renderer.uses_metal() =>
-                            {
-                                defer_drop((previous_owners, previous_tiles));
-                                self.map_renderer.update(&mut texture, patch, false);
-                                texture
-                            }
-                            previous => {
-                                if let Some(previous) = previous {
-                                    defer_drop(previous);
+                    }
+                    for tile in upserted_tiles {
+                        // A layout patch also contains neighbors that
+                        // only moved or changed color. Their list order
+                        // and search matches are still valid.
+                        let entry = scene.tiles.entry(tile.id);
+                        if !ranking_changed {
+                            ranking_changed = match &entry {
+                                std::collections::hash_map::Entry::Occupied(old) => {
+                                    let old = old.get();
+                                    old.size != tile.size
+                                        || old.file_count != tile.file_count
+                                        || old.path != tile.path
                                 }
-                                self.map_renderer.create(ctx, patch)
-                            }
-                        };
-                        if first_frame && let Some(start) = self.trace_stream_started {
-                            RenderTimer::report("first-map-submitted", start);
+                                std::collections::hash_map::Entry::Vacant(_) => true,
+                            };
                         }
-                        if new_root {
-                            self.partial_scan = false;
-                            new_watch_root = Some((stats.root.clone(), stats.real_root.clone()));
-                        }
-                        self.selected = self.selected.filter(|id| tiles.contains_key(id));
+                        entry.insert_entry(tile);
+                    }
+                    if ranking_changed {
                         self.view.invalidate_tiles();
-                        self.stats = Some(stats);
-                        self.ui_scene = Some(UiScene {
-                            generation,
-                            mode,
-                            bounds,
-                            physical_size,
-                            texture,
-                            owners,
-                            tiles,
-                            regions,
-                        });
-                    }
-                    WorkerEvent::Resized {
-                        generation,
-                        mut patch,
-                        tiles,
-                        regions,
-                    } => {
-                        if generation != worker.current_generation() {
-                            defer_drop((patch, tiles));
-                            continue;
-                        }
-                        self.worker_busy = false;
-                        if let Some(scene) = self.ui_scene.as_mut()
-                            && scene.generation == generation
-                        {
-                            let _timer = RenderTimer::start("ui-resize-submit");
-                            scene.owners =
-                                render::OwnerGrid::take_from_patch(scene.bounds, &mut patch);
-                            scene.physical_size = patch.size;
-                            self.map_renderer.update(&mut scene.texture, patch, true);
-                            self.selected = self.selected.filter(|id| tiles.contains_key(id));
-                            self.view.invalidate_tiles();
-                            scene.tiles = tiles;
-                            scene.regions = regions;
-                        }
-                    }
-                    WorkerEvent::Patch {
-                        generation,
-                        patches,
-                        removed_ids,
-                        upserted_tiles,
-                        regions,
-                        stats,
-                    } => {
-                        if generation != worker.current_generation() {
-                            defer_drop((patches, upserted_tiles));
-                            continue;
-                        }
-                        self.worker_busy = false;
-                        self.stats = Some(stats);
-                        if let Some(scene) = self.ui_scene.as_mut()
-                            && scene.generation == generation
-                        {
-                            let _timer = RenderTimer::start("ui-dirty-submit");
-                            for patch in patches {
-                                scene.owners.apply_patch(&patch);
-                                self.map_renderer.update(&mut scene.texture, patch, false);
-                            }
-                            if let Some(regions) = regions {
-                                scene.regions = regions;
-                            }
-                            let mut ranking_changed = !removed_ids.is_empty();
-                            for id in &removed_ids {
-                                scene.tiles.remove(id);
-                                if self.selected == Some(*id) {
-                                    self.selected = None;
-                                }
-                            }
-                            for tile in upserted_tiles {
-                                // A layout patch also contains neighbors that
-                                // only moved or changed color. Their list order
-                                // and search matches are still valid.
-                                let entry = scene.tiles.entry(tile.id);
-                                if !ranking_changed {
-                                    ranking_changed = match &entry {
-                                        std::collections::hash_map::Entry::Occupied(old) => {
-                                            let old = old.get();
-                                            old.size != tile.size
-                                                || old.file_count != tile.file_count
-                                                || old.path != tile.path
-                                        }
-                                        std::collections::hash_map::Entry::Vacant(_) => true,
-                                    };
-                                }
-                                entry.insert_entry(tile);
-                            }
-                            if ranking_changed {
-                                self.view.invalidate_tiles();
-                            }
-                        }
-                    }
-                    WorkerEvent::StreamFinished { generation, stats } => {
-                        if generation == worker.current_generation() {
-                            if let Some(start) = self.trace_stream_started.take() {
-                                RenderTimer::report("final-map-submitted", start);
-                            }
-                            self.worker_busy = false;
-                            self.partial_scan = false;
-                            new_watch_root = Some((stats.root.clone(), stats.real_root.clone()));
-                            self.stats = Some(stats);
-                        }
-                    }
-                    WorkerEvent::RootChanged { generation } => {
-                        if generation == worker.current_generation() {
-                            self.worker_busy = false;
-                            need_rescan = true;
-                        }
-                    }
-                    WorkerEvent::Idle { generation } => {
-                        if generation == worker.current_generation() {
-                            self.worker_busy = false;
-                        }
                     }
                 }
             }
+            WorkerEvent::Stats(stats) => {
+                if let Some(scene) = self.ui_scene.as_mut()
+                    && scene.generation == generation
+                {
+                    scene.stats = stats;
+                }
+            }
+            WorkerEvent::Unchanged => return,
+            WorkerEvent::Failed => {
+                self.worker_failed();
+                return;
+            }
         }
-        if let Some((root, real_root)) = new_watch_root {
-            self.start_watcher(root, real_root, ctx);
-        }
-        if need_rescan && self.job.is_none() {
-            self.launch_scan(ctx);
+
+        let trace_start = self.scan.trace_start();
+        if self.scan.finish(id) {
+            if let Some(start) = trace_start {
+                RenderTimer::report("final-map-submitted", start);
+            }
+            if let Some(scene) = &mut self.ui_scene
+                && scene.generation == generation
+                && matches!(scene.state, MapState::Partial)
+            {
+                let ctx = ctx.clone();
+                scene.state = watcher::WatchSession::start(
+                    scene.stats.root.clone(),
+                    scene.stats.real_root.clone(),
+                    Arc::new(move || ctx.request_repaint()),
+                )
+                .map_or(MapState::Complete, MapState::Live);
+            }
         }
     }
 
     fn handle_resize(&mut self, key: ViewportKey, ctx: &egui::Context) {
-        if self.is_streaming_scan() {
+        if self.scan.is_streaming() || self.worker.is_none() {
             self.pending_resize = None;
             return;
         }
@@ -1929,18 +835,11 @@ impl App {
             }
         }
         if let Some((size, deadline)) = self.pending_resize {
-            if now >= deadline && !self.worker_busy {
+            if now >= deadline && !self.worker_busy() {
                 self.pending_resize = None;
-                let generation = scene.generation;
-                if let Some(worker) = &self.worker {
-                    let _ = worker.tx.send(WorkerCmd::Resize {
-                        generation,
-                        physical_size: size,
-                    });
-                    self.worker_busy = true;
-                }
-            } else {
-                ctx.request_repaint_after(deadline.saturating_duration_since(now));
+                self.submit(WorkerCmd::Resize(size));
+            } else if now < deadline {
+                ctx.request_repaint_after(deadline - now);
             }
         }
     }
@@ -1954,12 +853,8 @@ impl eframe::App for App {
 
 impl Drop for App {
     fn drop(&mut self) {
-        if let Some(job) = &self.job {
-            job.cancel.store(true, Ordering::Relaxed);
-        }
-        self.watcher = None;
         if let Some(scene) = self.ui_scene.take() {
-            defer_drop(scene);
+            scene.dispose();
         }
     }
 }
@@ -2060,6 +955,8 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    use std::sync::{Mutex, atomic::AtomicBool};
 
     pub(super) fn snapshot() -> scan::ScanResult {
         let root = PathBuf::from("/disk");
@@ -2164,7 +1061,10 @@ mod tests {
                 ..Default::default()
             };
             run_frame(app, ctx, input);
-            if app.ui_scene.is_some() && !app.worker_busy && app.pending_scan_result.is_none() {
+            if app.ui_scene.is_some()
+                && !app.worker_busy()
+                && !matches!(app.scan, ScanState::Drawing { .. })
+            {
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -2187,24 +1087,18 @@ mod tests {
 
     #[test]
     fn scan_log_drawer_toggles_from_the_toolbar() {
-        let root = PathBuf::from("/disk");
         let mut app = App::default();
-        app.access = permission::Access::Granted;
-        app.stats = Some(SceneStats {
-            root: root.clone(),
-            real_root: root,
-            total_files: 0,
-            leaf_files: 0,
-            total_bytes: 0,
-            skipped: 107_462,
-            errors: (0..24).map(|i| format!("/disk/unreadable/{i}")).collect(),
-            elapsed: Duration::ZERO,
-        });
+        let mut data = snapshot();
+        data.files.clear();
+        data.skipped = 107_462;
+        data.errors = (0..24).map(|i| format!("/disk/unreadable/{i}")).collect();
+        app.scan = ScanState::with_result(data);
         let ctx = egui::Context::default();
         configure(&ctx);
+        settle(&mut app, &ctx);
         ctx.style_mut_of(egui::Theme::Dark, |style| style.animation_time = 0.0);
         let mut frame = |events, skipped| {
-            app.stats.as_mut().unwrap().skipped = skipped;
+            app.ui_scene.as_mut().unwrap().stats.skipped = skipped;
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0))),
                 events,
@@ -2361,9 +1255,8 @@ mod tests {
         let ctx = egui::Context::default();
         configure(&ctx);
         let mut app = App::default();
-        app.access = permission::Access::Granted;
         app.map_renderer = MapRenderer::Metal(Box::new(gpu::Renderer::new(&state)));
-        app.pending_scan_result = Some(snapshot());
+        app.scan = ScanState::with_result(snapshot());
         settle(&mut app, &ctx);
         let scene = app.ui_scene.as_ref().unwrap();
         let id = scene.texture.id();
@@ -2372,9 +1265,9 @@ mod tests {
 
         let mut updated = snapshot();
         updated.files.remove(0);
-        app.pending_scan_result = Some(updated);
+        app.scan = ScanState::with_result(updated);
         settle(&mut app, &ctx);
-        assert_eq!(app.stats.as_ref().unwrap().total_files, 2);
+        assert_eq!(app.stats().unwrap().total_files, 2);
         assert_eq!(app.ui_scene.as_ref().unwrap().texture.id(), id);
 
         app.set_layout_mode(LayoutMode::FileCount);
@@ -2384,15 +1277,7 @@ mod tests {
         assert_eq!(scene.texture.id(), id);
 
         let physical_size = [475, 271];
-        let worker = app.worker.as_ref().unwrap();
-        worker
-            .tx
-            .send(WorkerCmd::Resize {
-                generation: worker.current_generation(),
-                physical_size,
-            })
-            .unwrap();
-        app.worker_busy = true;
+        app.submit(WorkerCmd::Resize(physical_size)).unwrap();
         settle(&mut app, &ctx);
         let scene = app.ui_scene.take().unwrap();
         assert_eq!(scene.physical_size, physical_size);
@@ -2413,8 +1298,7 @@ mod tests {
         let ctx = egui::Context::default();
         configure(&ctx);
         let mut app = App::default();
-        app.access = permission::Access::Granted;
-        app.pending_scan_result = Some(snapshot());
+        app.scan = ScanState::with_result(snapshot());
         let folder_ratio = |scene: &UiScene| {
             let area = |path| {
                 let tile = scene
@@ -2454,7 +1338,7 @@ mod tests {
         let ctx = egui::Context::default();
         configure(&ctx);
         let mut app = App::default();
-        app.access = permission::Access::Granted;
+        app.scan = ScanState::Idle;
         run_frame(
             &mut app,
             &ctx,
@@ -2463,33 +1347,27 @@ mod tests {
                 ..Default::default()
             },
         );
-        app.pending_scan_result = Some(snapshot());
+        app.scan = ScanState::with_result(snapshot());
         settle(&mut app, &ctx);
 
         let initial_tex = app.ui_scene.as_ref().unwrap().texture.id();
-        let generation = app.ui_scene.as_ref().unwrap().generation;
-        assert_eq!(app.stats.as_ref().unwrap().total_files, 3);
+        assert_eq!(app.stats().unwrap().total_files, 3);
 
         // Remove one file -> texture handle is preserved (set_partial), transition created!
-        app.worker
-            .as_ref()
-            .unwrap()
-            .tx
-            .send(WorkerCmd::RemoveFile {
-                generation,
-                path: PathBuf::from("/disk/a/f1"),
-                identity: scan::FileIdentity {
-                    device: 1,
-                    inode: 10,
-                },
-            })
-            .unwrap();
-        app.worker_busy = true;
+        app.submit(WorkerCmd::Remove {
+            kind: file_actions::TargetKind::File,
+            path: PathBuf::from("/disk/a/f1"),
+            identity: scan::FileIdentity {
+                device: 1,
+                inode: 10,
+            },
+        })
+        .unwrap();
         settle(&mut app, &ctx);
 
         let scene = app.ui_scene.as_ref().unwrap();
         assert_eq!(scene.texture.id(), initial_tex);
-        assert_eq!(app.stats.as_ref().unwrap().total_files, 2);
+        assert_eq!(app.stats().unwrap().total_files, 2);
     }
 
     #[test]
@@ -2497,8 +1375,7 @@ mod tests {
         let ctx = egui::Context::default();
         configure(&ctx);
         let mut app = App::default();
-        app.access = permission::Access::Granted;
-        app.pending_scan_result = Some(snapshot());
+        app.scan = ScanState::with_result(snapshot());
         settle(&mut app, &ctx);
         // Hybrid view: 2 leaf folders (/disk/a, /disk/b).
         assert_eq!(app.ui_scene.as_ref().unwrap().tiles.len(), 2);
@@ -2507,10 +1384,10 @@ mod tests {
         let tex_before = app.ui_scene.as_ref().unwrap().texture.id();
         let mut updated = snapshot();
         updated.files.remove(0);
-        app.pending_scan_result = Some(updated);
+        app.scan = ScanState::with_result(updated);
         settle(&mut app, &ctx);
         assert_eq!(app.ui_scene.as_ref().unwrap().texture.id(), tex_before);
-        assert_eq!(app.stats.as_ref().unwrap().total_files, 2);
+        assert_eq!(app.stats().unwrap().total_files, 2);
     }
 
     #[test]
@@ -2519,8 +1396,7 @@ mod tests {
         let ctx = egui::Context::default();
         configure(&ctx);
         let mut app = App::default();
-        app.access = permission::Access::Granted;
-        app.pending_scan_result = Some(snapshot());
+        app.scan = ScanState::with_result(snapshot());
         settle(&mut app, &ctx);
 
         // Select a leaf folder tile in Hybrid mode.
@@ -2576,7 +1452,7 @@ mod tests {
         let ctx = egui::Context::default();
         configure(&ctx);
         let mut app = App::default();
-        app.access = permission::Access::Granted;
+        app.scan = ScanState::Idle;
         run_frame(
             &mut app,
             &ctx,
@@ -2585,11 +1461,14 @@ mod tests {
                 ..Default::default()
             },
         );
-        app.pending_scan_result = Some(scanned);
+        app.scan = ScanState::with_result(scanned);
         settle(&mut app, &ctx);
 
-        assert!(app.watcher.is_some());
-        assert_eq!(app.stats.as_ref().unwrap().total_files, 1);
+        assert!(matches!(
+            app.ui_scene.as_ref().unwrap().state,
+            MapState::Live(_)
+        ));
+        assert_eq!(app.stats().unwrap().total_files, 1);
         let tex_before = app.ui_scene.as_ref().unwrap().texture.id();
 
         // Externally add a new file on disk and wait for FSEvents -> incremental patch!
@@ -2601,13 +1480,13 @@ mod tests {
                 ..Default::default()
             };
             run_frame(&mut app, &ctx, input);
-            if app.stats.as_ref().is_some_and(|s| s.total_files == 2) && !app.worker_busy {
+            if app.stats().is_some_and(|s| s.total_files == 2) && !app.worker_busy() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(25));
         }
 
-        let total_files = app.stats.as_ref().unwrap().total_files;
+        let total_files = app.stats().unwrap().total_files;
         let tex_after = app.ui_scene.as_ref().unwrap().texture.id();
         drop(app);
         let _ = std::process::Command::new("/usr/bin/trash")
@@ -2623,7 +1502,7 @@ mod tests {
         let ctx = egui::Context::default();
         configure(&ctx);
         let mut app = App::default();
-        app.access = permission::Access::Granted;
+        app.scan = ScanState::Idle;
         run_frame(
             &mut app,
             &ctx,
@@ -2633,22 +1512,7 @@ mod tests {
             },
         );
 
-        let (stream_tx, stream_rx) = mpsc::channel();
-        let (done_tx, done_rx) = mpsc::channel();
-        app.job = Some(ScanJob {
-            cancel: Arc::new(AtomicBool::new(false)),
-            progress: Arc::new(Mutex::new(scan::ScanProgress::default())),
-            kind: ScanJobKind::Streaming {
-                stream_rx,
-                done_rx,
-                pending_start: None,
-                pending_batch: scan::ScanBatch::default(),
-                stream_started_on_worker: false,
-                finished_received: false,
-                finish_dispatched: false,
-                done_ok: false,
-            },
-        });
+        let stream_tx = app.scan.test_stream();
 
         let root = PathBuf::from("/stream-test");
         let root_id = scan::FileIdentity {
@@ -2707,9 +1571,12 @@ mod tests {
             .unwrap();
 
         settle(&mut app, &ctx);
-        assert!(app.job.is_some(), "scan job still running during streaming");
-        assert_eq!(app.stats.as_ref().unwrap().total_files, 1);
-        assert_eq!(app.stats.as_ref().unwrap().total_bytes, 1000);
+        assert!(
+            app.scan.is_streaming(),
+            "scan job still running during streaming"
+        );
+        assert_eq!(app.stats().unwrap().total_files, 1);
+        assert_eq!(app.stats().unwrap().total_bytes, 1000);
         let tex_id = app.ui_scene.as_ref().unwrap().texture.id();
 
         // Final batch arrives -> incrementally updates same texture with smooth animation!
@@ -2745,23 +1612,23 @@ mod tests {
                 elapsed: Duration::from_millis(450),
             }))
             .unwrap();
-        done_tx.send(Ok(())).unwrap();
 
         settle(&mut app, &ctx);
-        assert!(app.job.is_none(), "scan job cleared after final batch");
-        assert_eq!(app.stats.as_ref().unwrap().total_files, 2);
-        assert_eq!(app.stats.as_ref().unwrap().total_bytes, 4000);
+        assert!(
+            matches!(app.scan, ScanState::Idle),
+            "scan job cleared after final batch"
+        );
+        assert_eq!(app.stats().unwrap().total_files, 2);
+        assert_eq!(app.stats().unwrap().total_bytes, 4000);
         assert_eq!(app.ui_scene.as_ref().unwrap().texture.id(), tex_id);
 
         // Subsequent rescan on an already-loaded scene uses non-streaming Full mode.
         app.launch_scan(&ctx);
         assert!(
-            app.job.as_ref().is_some_and(|j| !j.is_streaming()),
+            matches!(app.scan, ScanState::Running(_)) && !app.scan.is_streaming(),
             "rescan must NOT stream over an existing map"
         );
-        if let Some(job) = app.job.take() {
-            job.cancel.store(true, Ordering::Relaxed);
-        }
+        app.scan.stop();
     }
 
     #[test]
@@ -2769,7 +1636,7 @@ mod tests {
         let ctx = egui::Context::default();
         configure(&ctx);
         let mut app = App::default();
-        app.access = permission::Access::Granted;
+        app.scan = ScanState::Idle;
         run_frame(
             &mut app,
             &ctx,
@@ -2779,22 +1646,7 @@ mod tests {
             },
         );
 
-        let (stream_tx, stream_rx) = mpsc::channel();
-        let (done_tx, done_rx) = mpsc::channel();
-        app.job = Some(ScanJob {
-            cancel: Arc::new(AtomicBool::new(false)),
-            progress: Arc::new(Mutex::new(scan::ScanProgress::default())),
-            kind: ScanJobKind::Streaming {
-                stream_rx,
-                done_rx,
-                pending_start: None,
-                pending_batch: scan::ScanBatch::default(),
-                stream_started_on_worker: false,
-                finished_received: false,
-                finish_dispatched: false,
-                done_ok: false,
-            },
-        });
+        let stream_tx = app.scan.test_stream();
 
         let root = PathBuf::from("/switch-test");
         let root_id = scan::FileIdentity {
@@ -2901,7 +1753,6 @@ mod tests {
                 elapsed: Duration::from_millis(300),
             }))
             .unwrap();
-        done_tx.send(Ok(())).unwrap();
         settle(&mut app, &ctx);
 
         let rects_by_path = |scene: &UiScene| -> HashMap<PathBuf, treemap::Rect> {
@@ -2945,34 +1796,19 @@ mod tests {
         // Remove a file and resize while in FileCount mode, then switch back to Size:
         // Size must apply both the deferred dirty edit and the resize incrementally
         // while still keeping `a` on the left of `b`.
-        let generation = app.ui_scene.as_ref().unwrap().generation;
-        app.worker
-            .as_ref()
-            .unwrap()
-            .tx
-            .send(WorkerCmd::RemoveFile {
-                generation,
-                path: dir_a.join("f2"),
-                identity: scan::FileIdentity {
-                    device: 1,
-                    inode: 11,
-                },
-            })
-            .unwrap();
-        app.worker_busy = true;
+        app.submit(WorkerCmd::Remove {
+            kind: file_actions::TargetKind::File,
+            path: dir_a.join("f2"),
+            identity: scan::FileIdentity {
+                device: 1,
+                inode: 11,
+            },
+        })
+        .unwrap();
         settle(&mut app, &ctx);
 
         let resized_phys = [640, 420];
-        app.worker
-            .as_ref()
-            .unwrap()
-            .tx
-            .send(WorkerCmd::Resize {
-                generation,
-                physical_size: resized_phys,
-            })
-            .unwrap();
-        app.worker_busy = true;
+        app.submit(WorkerCmd::Resize(resized_phys)).unwrap();
         settle(&mut app, &ctx);
         assert_eq!(app.ui_scene.as_ref().unwrap().physical_size, resized_phys);
 

@@ -100,8 +100,8 @@ impl App {
         let area = ui.max_rect();
         let center = area.center();
         let p = ui.painter();
-        if self.permission_rx.is_some() || !cfg!(target_os = "macos") {
-            let pending = self.permission_rx.is_some();
+        let pending = matches!(self.scan, ScanState::Checking(_));
+        if pending || !cfg!(target_os = "macos") {
             let title = if pending {
                 "正在检查磁盘访问权限"
             } else {
@@ -158,7 +158,7 @@ impl App {
             ui.label(RichText::new("Visualize Disk").font(strong(16.)));
         });
         ui.add_space(28.);
-        let heading = if self.access == Access::Denied {
+        let heading = if self.scan.access() == Access::Denied {
             "需要完全磁盘访问权限"
         } else {
             "无法确认磁盘访问权限"
@@ -241,8 +241,9 @@ impl App {
     pub(super) fn empty_map(&mut self, ui: &Ui, canvas: Rect, progress: Option<ScanProgress>) {
         let p = ui.painter_at(canvas);
         let center = canvas.center() - vec2(0., 24.);
-        let loading = self.job.is_some() || self.worker_busy || self.pending_scan_result.is_some();
-        let stopped = !loading && self.stats.is_none();
+        let status = self.workspace_status();
+        let loading = status.scanning() || status == WorkspaceStatus::Drawing || self.worker_busy();
+        let stopped = status == WorkspaceStatus::Stopped;
         let counts = self.displayed_mode() == LayoutMode::FileCount;
         if loading {
             illustration(&p, center - vec2(0., 56.), 176.);
@@ -320,7 +321,6 @@ impl App {
     }
 
     pub(super) fn overlays(&mut self, ctx: &egui::Context) {
-        self.collect_notices();
         let mut dismiss = false;
         if let Some(notice) = &self.notice {
             if let Some(deadline) = notice.expires {
@@ -373,8 +373,7 @@ impl App {
         };
 
         let errors = self
-            .stats
-            .as_ref()
+            .stats()
             .map_or(&[][..], |stats| stats.errors.as_slice());
         let bounds = ui.ctx().content_rect().shrink(8.0);
         let width = bounds.width().min(480.0);

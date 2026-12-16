@@ -393,7 +393,7 @@ impl App {
         let Some(tile) = tile else {
             let start = x + 52.;
             let (icon, heading, caption) = if let Some(progress) = progress {
-                let live = if self.is_streaming_scan() {
+                let live = if self.scan.is_streaming() {
                     "正在扫描系统盘"
                 } else {
                     "重新扫描中，当前显示上次结果"
@@ -407,7 +407,7 @@ impl App {
                         bytes(progress.bytes)
                     ),
                 )
-            } else if let Some(stats) = &self.stats {
+            } else if let Some(stats) = self.stats() {
                 let root = stats.root.to_string_lossy();
                 let count = number(stats.displayed_files(mode) as u64);
                 let info = if mode == LayoutMode::Size {
@@ -418,7 +418,7 @@ impl App {
                 } else {
                     format!("{root}   ·   图中共 {count} 个文件")
                 };
-                if self.partial_scan {
+                if self.partial_map() {
                     (Icon::Warning, "部分扫描结果", info)
                 } else {
                     (Icon::Disk, "系统磁盘", info)
@@ -431,7 +431,7 @@ impl App {
                 &p,
                 icon_bg.center(),
                 18.,
-                if self.partial_scan && progress.is_none() {
+                if self.partial_map() && progress.is_none() {
                     WARNING
                 } else {
                     MUTED
@@ -481,7 +481,6 @@ impl App {
             let gap = if narrow { 4. } else { 8. };
             let side = ((rect.width() - 52.) / 4. - gap).clamp(20., 32.);
             let can_trash = tile.trash_allowed();
-            let deleting = self.trash_rx.is_some() || self.is_streaming_scan() || self.partial_scan;
             let trash_label = format!("移到{}", platform::TRASH_NAME);
             let mut button = |width, icon, label: &str, style, enabled, hint: &str| {
                 right -= width;
@@ -507,9 +506,9 @@ impl App {
                     Key::Backspace,
                 ));
                 let action = format!("{trash_label}  {shortcut}");
-                let hint = if self.is_streaming_scan() {
+                let hint = if self.scan.is_streaming() {
                     "首次扫描完成后可移动此项"
-                } else if self.partial_scan {
+                } else if self.partial_map() {
                     "请先重新扫描，确认项目完整"
                 } else {
                     &action
@@ -519,7 +518,7 @@ impl App {
                     Icon::Trash,
                     &trash_label,
                     Style::Danger,
-                    !deleting,
+                    self.can_trash(),
                     hint,
                 );
             } else {
@@ -556,7 +555,7 @@ impl App {
             }
         }
 
-        let total = self.stats.as_ref().map_or(0, |s| mode.total(s));
+        let total = self.stats().map_or(0, |s| mode.total(s));
         let primary = tile.metric(mode);
         let share = percent(tile.weight(mode), total);
         let secondary = if tile.is_folder && right - start > 405. {

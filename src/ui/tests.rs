@@ -6,8 +6,7 @@ fn workspace() -> (App, Context) {
     let ctx = Context::default();
     configure(&ctx);
     let mut app = App::default();
-    app.access = Access::Granted;
-    app.pending_scan_result = Some(snapshot());
+    app.scan = ScanState::with_result(snapshot());
     settle(&mut app, &ctx);
     (app, ctx)
 }
@@ -254,14 +253,16 @@ fn rankings_and_filtered_results_follow_rescans_and_metric_switches() {
     app.view.search = "DISK".into();
     let mut updated = snapshot();
     updated.files.last_mut().unwrap().size = 20_000;
-    app.pending_scan_result = Some(updated);
+    app.scan = ScanState::with_result(updated);
     settle(&mut app, &ctx);
     assert_eq!(app.view.ranking.as_deref(), Some([b, a].as_slice()));
     assert_eq!(app.view.matches, app.view.ranking);
+    app.selected = Some(a);
     app.set_layout_mode(LayoutMode::FileCount);
     settle(&mut app, &ctx);
     assert_eq!(app.view.ranking.as_deref(), Some([a, b].as_slice()));
     assert_eq!(app.view.matches, app.view.ranking);
+    assert_eq!(app.selected, Some(a));
 }
 
 #[test]
@@ -286,22 +287,126 @@ fn search_reaches_beyond_the_top_hundred_and_ties_have_a_stable_order() {
 }
 
 #[test]
-fn unchanged_files_still_refresh_scan_details_and_clear_partial_status() {
+fn unchanged_files_still_refresh_scan_details() {
     let (mut app, ctx) = workspace();
     let generation = app.ui_scene.as_ref().unwrap().generation;
     let mut updated = snapshot();
     updated.elapsed = Duration::from_secs(9);
     updated.skipped = 17;
     updated.errors = vec!["跳过的路径".into()];
-    app.pending_scan_result = Some(updated);
+    app.scan = ScanState::with_result(updated);
     settle(&mut app, &ctx);
-    let stats = app.stats.as_ref().unwrap();
+    let stats = app.stats().unwrap();
     assert_eq!(stats.elapsed, Duration::from_secs(9));
     assert_eq!(stats.skipped, 17);
     assert_eq!(stats.errors, ["跳过的路径"]);
     assert_eq!(app.ui_scene.as_ref().unwrap().generation, generation);
+}
 
-    app.partial_scan = true;
+fn preview() -> (
+    App,
+    Context,
+    std::sync::mpsc::Sender<crate::scan::ScanStreamEvent>,
+) {
+    use crate::scan::{ScanBatch, ScanStreamEvent};
+    let ctx = Context::default();
+    configure(&ctx);
+    let mut app = App::default();
+    let tx = app.scan.test_stream();
+    let data = snapshot();
+    tx.send(ScanStreamEvent::Started {
+        root: data.root.clone(),
+        real_root: data.root,
+        root_identity: data.directories[0].identity,
+    })
+    .unwrap();
+    tx.send(ScanStreamEvent::Batch(ScanBatch {
+        directories: data.directories.to_vec(),
+        files: data.files,
+        ..Default::default()
+    }))
+    .unwrap();
+    settle(&mut app, &ctx);
+    assert_eq!(app.workspace_status(), WorkspaceStatus::Scanning);
+    assert!(!app.can_rescan() && !app.can_trash());
+    (app, ctx, tx)
+}
+
+#[test]
+fn empty_scan_completes_without_an_intermediate_preview() {
+    use crate::scan::{ScanBatch, ScanStreamEvent};
+    let ctx = Context::default();
+    configure(&ctx);
+    let mut app = App::default();
+    let tx = app.scan.test_stream();
+    let data = snapshot();
+    tx.send(ScanStreamEvent::Started {
+        root: data.root.clone(),
+        real_root: data.root,
+        root_identity: data.directories[0].identity,
+    })
+    .unwrap();
+    tx.send(ScanStreamEvent::Finished(ScanBatch::default()))
+        .unwrap();
+    drop(tx);
+    settle(&mut app, &ctx);
+    assert!(matches!(
+        app.workspace_status(),
+        WorkspaceStatus::Complete | WorkspaceStatus::Live
+    ));
+    assert!(!app.has_map() && app.can_rescan());
+    assert_eq!(app.stats().unwrap().total_files, 0);
+}
+
+#[test]
+fn stopping_in_the_toolbar_keeps_a_read_only_preview_until_rescanned() {
+    let (mut app, ctx, tx) = preview();
+    let generation = app.ui_scene.as_ref().unwrap().generation;
+    let mut draw = |events| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 760.))),
+                events,
+                ..Default::default()
+            },
+            |ui| app.ui_root(ui, None),
+        );
+        output.textures_delta.clear();
+        output
+    };
+    let stop = draw(vec![])
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == "停止扫描" => {
+                Some(text.pos + text.galley.rect.center().to_vec2())
+            }
+            _ => None,
+        })
+        .expect("the toolbar offers cancellation during a preview");
+    for pressed in [true, false] {
+        draw(vec![
+            Event::PointerMoved(stop),
+            Event::PointerButton {
+                pos: stop,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+    }
+    assert_eq!(app.workspace_status(), WorkspaceStatus::Stopping);
+    tx.send(crate::scan::ScanStreamEvent::Finished(
+        crate::scan::ScanBatch {
+            skipped: 87,
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.workspace_status(), WorkspaceStatus::Partial);
+    assert_eq!(app.stats().unwrap().skipped, 0);
+    assert!(app.can_rescan() && !app.can_trash());
     app.selected = Some(tile_id(&app, "a"));
     frame(
         &mut app,
@@ -309,11 +414,49 @@ fn unchanged_files_still_refresh_scan_details_and_clear_partial_status() {
         vec![key(Key::Backspace, Modifiers::COMMAND)],
     );
     assert!(app.trash_rx.is_none());
-    app.pending_scan_result = Some(snapshot());
+    app.scan = ScanState::with_result(snapshot());
     settle(&mut app, &ctx);
-    assert!(!app.partial_scan);
+    assert!(!app.partial_map());
+    assert!(app.can_trash());
     assert!(app.selected.is_none());
     assert_ne!(app.ui_scene.as_ref().unwrap().generation, generation);
+}
+
+#[test]
+fn failed_initial_scan_stays_partial_through_layout_changes() {
+    let (mut app, ctx, tx) = preview();
+    tx.send(crate::scan::ScanStreamEvent::Failed("扫描中断".into()))
+        .unwrap();
+    frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.workspace_status(), WorkspaceStatus::Partial);
+    assert_eq!(app.notice.as_ref().unwrap().text, "扫描中断");
+    app.set_layout_mode(LayoutMode::FileCount);
+    settle(&mut app, &ctx);
+    assert_eq!(app.workspace_status(), WorkspaceStatus::Partial);
+    assert!(!app.can_trash());
+}
+
+#[test]
+fn cancelling_a_rescan_preserves_the_complete_map_and_selection() {
+    let (mut app, ctx) = workspace();
+    let id = tile_id(&app, "a");
+    app.selected = Some(id);
+    let scene = app.ui_scene.as_ref().unwrap();
+    let generation = scene.generation;
+    let texture = scene.texture.id();
+    let status = app.workspace_status();
+    let mut data = snapshot();
+    data.files.clear();
+    app.scan = ScanState::with_result(data);
+    assert_eq!(app.workspace_status(), WorkspaceStatus::Rescanning);
+    app.scan.stop();
+    frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.workspace_status(), status);
+    assert_eq!(app.selected, Some(id));
+    assert_eq!(app.stats().unwrap().total_files, 3);
+    assert_eq!(app.ui_scene.as_ref().unwrap().generation, generation);
+    assert_eq!(app.ui_scene.as_ref().unwrap().texture.id(), texture);
+    assert!(app.can_rescan() && app.can_trash());
 }
 
 #[test]
@@ -445,7 +588,7 @@ mod macos_titlebar {
     #[test]
     fn toolbar_controls_stay_disjoint_at_the_minimum_window_size() {
         let (mut app, ctx) = workspace();
-        app.stats.as_mut().unwrap().skipped = 99_231;
+        app.ui_scene.as_mut().unwrap().stats.skipped = 99_231;
         for zoom in [1., 1.5, 2., 2.5, 3., 5.] {
             ctx.set_zoom_factor(zoom);
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -551,7 +694,7 @@ mod macos_titlebar {
         let ctx = Context::default();
         configure(&ctx);
         let mut app = App::default();
-        app.access = Access::Granted;
+        app.scan = ScanState::Idle;
         let mut time = 0.;
         let mut draw = |maximized: bool, fullscreen: bool, events: Vec<Event>| {
             // A pause between double-clicks keeps them separate from a triple-click.
@@ -598,7 +741,7 @@ mod macos_titlebar {
     #[test]
     fn permission_screen_keeps_the_titlebar_draggable() {
         let mut app = App::default();
-        app.access = Access::Denied;
+        app.scan = ScanState::Denied;
         let ctx = Context::default();
         configure(&ctx);
         frame(&mut app, &ctx, vec![]);
@@ -609,7 +752,7 @@ mod macos_titlebar {
     #[test]
     fn permission_actions_can_be_scrolled_into_view_at_high_zoom() {
         let mut app = App::default();
-        app.access = Access::Denied;
+        app.scan = ScanState::Denied;
         let ctx = Context::default();
         configure(&ctx);
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(860., 560.) / 2.5);

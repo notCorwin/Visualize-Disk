@@ -9,8 +9,8 @@ mod titlebar;
 mod widgets;
 
 use crate::{
-    App, LayoutMode, NodeId, Notice, NoticeKind, SceneStats, TileInfo, UiScene, ViewportKey, bytes,
-    permission::Access, platform, scan::ScanProgress,
+    App, LayoutMode, MapState, NodeId, Notice, NoticeKind, ScanState, SceneStats, TileInfo,
+    UiScene, ViewportKey, bytes, permission::Access, platform, scan::ScanProgress,
 };
 use eframe::egui::{
     self, Align2, Color32, FontId, Key, Modifiers, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
@@ -20,7 +20,6 @@ use eframe::egui::{
 pub(crate) use map::tooltip_size;
 use std::{
     borrow::Cow,
-    sync::atomic::Ordering,
     time::{Duration, Instant},
 };
 pub(crate) use widgets::configure;
@@ -34,8 +33,15 @@ pub(crate) struct ViewState {
     focus_search: bool,
     ranking: Option<Vec<NodeId>>,
     matches: Option<Vec<NodeId>>,
-    scroll_to_top: bool,
-    scroll_to_selection: bool,
+    scroll: ScrollTarget,
+}
+
+#[derive(Default)]
+enum ScrollTarget {
+    #[default]
+    Unchanged,
+    Top,
+    Selection,
 }
 
 impl ViewState {
@@ -47,7 +53,7 @@ impl ViewState {
     fn reset_search(&mut self) {
         self.search.clear();
         self.matches = None;
-        self.scroll_to_top = true;
+        self.scroll = ScrollTarget::Top;
     }
 }
 
@@ -163,6 +169,37 @@ impl Workspace {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkspaceStatus {
+    Scanning,
+    Rescanning,
+    Stopping,
+    Drawing,
+    Partial,
+    Live,
+    Complete,
+    Stopped,
+}
+
+impl WorkspaceStatus {
+    fn scanning(self) -> bool {
+        matches!(self, Self::Scanning | Self::Rescanning | Self::Stopping)
+    }
+
+    fn label(self) -> (&'static str, Color32) {
+        match self {
+            Self::Scanning => ("正在扫描", ACCENT),
+            Self::Rescanning => ("重新扫描中", ACCENT),
+            Self::Stopping => ("正在停止", ACCENT),
+            Self::Drawing => ("正在绘图", ACCENT),
+            Self::Partial => ("部分扫描结果", WARNING),
+            Self::Live => ("实时更新", ACCENT),
+            Self::Complete => ("扫描完成", MUTED),
+            Self::Stopped => ("扫描已停止", MUTED),
+        }
+    }
+}
+
 impl App {
     pub(crate) fn ui_root(&mut self, ui: &mut Ui, frame: Option<&eframe::Frame>) {
         let ctx = ui.ctx().clone();
@@ -170,7 +207,7 @@ impl App {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG))
             .show(ui, |ui| {
-                if self.access == Access::Granted {
+                if self.scan.access() == Access::Granted {
                     self.workspace(ui, frame);
                 } else {
                     self.canvas_rect = None;
@@ -181,12 +218,12 @@ impl App {
             });
         self.overlays(&ctx);
 
-        if self.job.is_some()
-            || self.reveal_rx.is_some()
+        if matches!(
+            self.scan,
+            ScanState::Checking(_) | ScanState::Running(_) | ScanState::Stopping(_)
+        ) || self.reveal_rx.is_some()
             || self.trash_rx.is_some()
-            || self.permission_rx.is_some()
-            || self.worker_busy
-            || self.watch_flush_at.is_some()
+            || self.worker_busy()
         {
             ctx.request_repaint_after(Duration::from_millis(80));
         }
@@ -199,29 +236,39 @@ impl App {
     }
 
     fn has_map(&self) -> bool {
-        self.ui_scene
-            .as_ref()
-            .is_some_and(|scene| !scene.tiles.is_empty())
-            && self
-                .stats
-                .as_ref()
-                .is_some_and(|s| s.displayed_files(self.displayed_mode()) > 0)
+        self.ui_scene.as_ref().is_some_and(|scene| {
+            !scene.tiles.is_empty() && scene.stats.displayed_files(scene.mode) > 0
+        })
+    }
+
+    fn workspace_status(&self) -> WorkspaceStatus {
+        use WorkspaceStatus::*;
+        match self.scan {
+            ScanState::Running(_) if self.scan.is_streaming() => Scanning,
+            ScanState::Running(_) => Rescanning,
+            ScanState::Stopping(_) => Stopping,
+            ScanState::Drawing { .. } => Drawing,
+            _ => match self.ui_scene.as_ref().map(|scene| &scene.state) {
+                Some(MapState::Live(watch)) if watch.root_changed() => Partial,
+                Some(MapState::Live(_)) => Live,
+                Some(MapState::Complete) => Complete,
+                _ if self.worker_busy() => Drawing,
+                Some(MapState::Partial) => Partial,
+                None => Stopped,
+            },
+        }
     }
 
     fn workspace(&mut self, ui: &mut Ui, frame: Option<&eframe::Frame>) {
         let ctx = ui.ctx().clone();
         self.shortcuts(&ctx);
         let layout = Workspace::new(ui.max_rect(), self.view.sidebar_hidden);
-        let progress = self
-            .job
-            .as_ref()
-            .map(|job| *job.progress.lock().unwrap_or_else(|e| e.into_inner()));
-        let log_anchor = self.toolbar(ui, layout.toolbar, frame, progress);
         self.canvas_rect = Some(layout.canvas);
         let key = ViewportKey::new(layout.canvas.size(), ctx.pixels_per_point());
-        if let Some(data) = self.pending_scan_result.take() {
-            self.submit_scan_result(data, key, &ctx);
-        }
+        self.advance_scan(key, &ctx);
+        self.poll_watcher(&ctx);
+        let progress = self.scan.progress();
+        let log_anchor = self.toolbar(ui, layout.toolbar, frame, progress);
         self.handle_resize(key, &ctx);
 
         if !self.has_map() {
@@ -238,11 +285,13 @@ impl App {
         let hovered = self.map_hit(&response);
         if response.clicked() {
             self.selected = hovered;
-            self.view.scroll_to_selection = true;
             if let Some(matches) = &self.view.matches
                 && hovered.is_some_and(|id| !matches.contains(&id))
             {
                 self.view.reset_search();
+            }
+            if hovered.is_some() {
+                self.view.scroll = ScrollTarget::Selection;
             }
         }
         if let Some(scene) = &self.ui_scene {
@@ -296,13 +345,6 @@ impl App {
         if self.can_rescan() && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::R)) {
             self.launch_scan(ctx);
         }
-    }
-
-    fn can_rescan(&self) -> bool {
-        self.job.is_none()
-            && self.pending_scan_result.is_none()
-            && self.trash_rx.is_none()
-            && !self.worker_busy
     }
 
     fn copy_path(&mut self, ctx: &egui::Context) {
@@ -390,7 +432,7 @@ impl App {
                 .on_hover_text(mode.explanation());
             if control.clicked() {
                 self.set_layout_mode(mode);
-                self.view.scroll_to_top = true;
+                self.view.scroll = ScrollTarget::Top;
             }
         }
 
@@ -435,7 +477,8 @@ impl App {
             right -= 16.;
         }
 
-        let scanning = self.job.is_some();
+        let status = self.workspace_status();
+        let scanning = status.scanning();
         let (icon, label) = if scanning {
             (Icon::Stop, "停止扫描")
         } else {
@@ -444,24 +487,20 @@ impl App {
         let slim = available < 900.;
         let width = if slim { button_width } else { 108. };
         right -= width;
-        let enabled = self.job.as_ref().map_or_else(
-            || self.can_rescan(),
-            |job| !job.cancel.load(Ordering::Relaxed),
-        );
-        let hint = if scanning {
-            if !enabled {
-                "正在停止扫描…".to_owned()
-            } else if self.is_streaming_scan() {
-                "停止扫描并保留当前进度".to_owned()
-            } else {
-                "停止扫描并保留上次结果".to_owned()
-            }
-        } else {
-            format!(
+        let enabled = match status {
+            WorkspaceStatus::Scanning | WorkspaceStatus::Rescanning => true,
+            WorkspaceStatus::Stopping => false,
+            _ => self.can_rescan(),
+        };
+        let hint = match status {
+            WorkspaceStatus::Stopping => "正在停止扫描…".to_owned(),
+            WorkspaceStatus::Scanning => "停止扫描并保留当前进度".to_owned(),
+            WorkspaceStatus::Rescanning => "停止扫描并保留上次结果".to_owned(),
+            _ => format!(
                 "{label}  {}",
                 ui.ctx()
                     .format_shortcut(&egui::KeyboardShortcut::new(Modifiers::COMMAND, Key::R))
-            )
+            ),
         };
         let rescan = Button::new(icon, label, Style::Filled)
             .compact(slim)
@@ -469,8 +508,8 @@ impl App {
             .show(ui, at(right, y, width, 32.))
             .on_hover_text(hint);
         if rescan.clicked() && enabled {
-            if let Some(job) = &self.job {
-                job.cancel.store(true, Ordering::Relaxed);
+            if scanning {
+                self.scan.stop();
             } else {
                 self.launch_scan(ui.ctx());
             }
@@ -478,7 +517,7 @@ impl App {
         right -= if dense { step - button_width } else { 12. };
         let skipped = progress
             .map(|v| v.skipped)
-            .or_else(|| self.stats.as_ref().map(|s| s.skipped))
+            .or_else(|| self.stats().map(|s| s.skipped))
             .unwrap_or(0);
         let anchor = (skipped > 0 || self.show_errors).then(|| {
             let count = number(skipped);
@@ -517,28 +556,11 @@ impl App {
         let actions = at(right, y, rect.right() - pad - right, 32.);
         bar.handle_input(&[modes, actions]);
         let space = right - modes.right() - 32.;
-        let (status, color) = if scanning {
-            let text = if !enabled {
-                "正在停止"
-            } else if self.is_streaming_scan() || self.stats.is_none() {
-                "正在扫描"
-            } else {
-                "重新扫描中"
-            };
-            (text, ACCENT)
-        } else if self.worker_busy && self.partial_scan {
-            ("正在绘图", ACCENT)
-        } else if self.partial_scan && self.stats.is_some() {
-            ("部分扫描结果", WARNING)
-        } else if self.stats.is_some() && self.watcher.is_some() {
-            ("实时更新", ACCENT)
-        } else if self.stats.is_some() {
-            ("扫描完成", MUTED)
-        } else if self.worker_busy || self.pending_scan_result.is_some() {
-            ("正在绘图", ACCENT)
-        } else {
-            ("扫描已停止", MUTED)
-        };
+        let complete = self
+            .stats()
+            .filter(|_| matches!(status, WorkspaceStatus::Live | WorkspaceStatus::Complete));
+        let live = status == WorkspaceStatus::Live;
+        let (status, color) = status.label();
         let fits = |s: &str| {
             p.layout_no_wrap(s.into(), FontId::proportional(13.), MUTED)
                 .size()
@@ -546,13 +568,9 @@ impl App {
                 <= space
         };
         if fits(status) {
-            let complete = self
-                .stats
-                .as_ref()
-                .filter(|_| !scanning && !self.partial_scan);
             let timed = complete.map(|s| {
                 let elapsed = s.elapsed.as_secs_f64();
-                if self.watcher.is_some() {
+                if live {
                     format!("{status}  ·  上次扫描 {elapsed:.1} 秒")
                 } else {
                     format!("{status}  ·  {elapsed:.1} 秒")

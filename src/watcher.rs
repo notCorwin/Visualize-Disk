@@ -1,8 +1,13 @@
 //! Native macOS FSEvents filesystem watcher for incremental directory updates.
 //! Emits coalesced dirty directory paths off the UI thread and wakes egui.
-use std::path::PathBuf;
-#[cfg(not(target_os = "macos"))]
-use std::sync::mpsc;
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{Arc, mpsc},
+    time::{Duration, Instant},
+};
+
+const WATCH_DEBOUNCE: Duration = Duration::from_millis(180);
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Debug)]
@@ -13,6 +18,114 @@ pub enum WatchEvent {
     RescanSubtree(PathBuf),
     /// The watched root itself was renamed, unmounted, or replaced.
     RootChanged,
+}
+
+/// The receiver and any deferred changes belong to the same watched root.
+pub(super) struct WatchSession {
+    _watcher: FsWatcher,
+    rx: mpsc::Receiver<WatchEvent>,
+    pending: PendingChanges,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ScanDepth {
+    Direct,
+    Subtree,
+}
+
+pub(super) type DirectoryUpdates = BTreeMap<PathBuf, ScanDepth>;
+
+#[derive(Default)]
+enum PendingChanges {
+    #[default]
+    Idle,
+    Debouncing {
+        deadline: Instant,
+        updates: DirectoryUpdates,
+    },
+    RootChanged,
+}
+
+pub(super) enum WatchAction {
+    RepaintAfter(Duration),
+    Submit(DirectoryUpdates),
+    Rescan,
+}
+
+impl PendingChanges {
+    fn push(&mut self, event: WatchEvent, now: Instant) {
+        // A lost root supersedes every directory update from that watcher.
+        // Even a continuous stream of later events must not postpone the rescan.
+        if matches!(self, Self::Idle) {
+            *self = Self::Debouncing {
+                deadline: now + WATCH_DEBOUNCE,
+                updates: DirectoryUpdates::new(),
+            };
+        }
+        let Self::Debouncing { deadline, updates } = self else {
+            return;
+        };
+        *deadline = now + WATCH_DEBOUNCE;
+        match event {
+            WatchEvent::RootChanged => *self = Self::RootChanged,
+            WatchEvent::DirtyDirs(dirs) => {
+                for path in dirs {
+                    updates.entry(path).or_insert(ScanDepth::Direct);
+                }
+            }
+            WatchEvent::RescanSubtree(path) => {
+                updates.insert(path, ScanDepth::Subtree);
+            }
+        }
+    }
+
+    fn poll(&mut self, now: Instant, ready: bool) -> Option<WatchAction> {
+        if !ready {
+            return None;
+        }
+        match self {
+            Self::Idle => None,
+            Self::Debouncing { deadline, .. } if now < *deadline => {
+                Some(WatchAction::RepaintAfter(*deadline - now))
+            }
+            Self::Debouncing { updates, .. } => {
+                let updates = std::mem::take(updates);
+                *self = Self::Idle;
+                Some(WatchAction::Submit(updates))
+            }
+            Self::RootChanged => {
+                *self = Self::Idle;
+                Some(WatchAction::Rescan)
+            }
+        }
+    }
+}
+
+impl WatchSession {
+    pub fn start(
+        root: PathBuf,
+        real_root: PathBuf,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<Self> {
+        let (tx, rx) = mpsc::channel();
+        let watcher = FsWatcher::start(root, real_root, tx, wake)?;
+        Some(Self {
+            _watcher: watcher,
+            rx,
+            pending: PendingChanges::Idle,
+        })
+    }
+
+    pub fn root_changed(&self) -> bool {
+        matches!(self.pending, PendingChanges::RootChanged)
+    }
+
+    pub fn poll(&mut self, now: Instant, ready: bool) -> Option<WatchAction> {
+        for event in self.rx.try_iter() {
+            self.pending.push(event, now);
+        }
+        self.pending.poll(now, ready)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -390,6 +503,60 @@ impl FsWatcher {
         _wake: std::sync::Arc<dyn Fn() + Send + Sync>,
     ) -> Option<Self> {
         None
+    }
+}
+
+#[cfg(test)]
+mod debounce_tests {
+    use super::*;
+
+    #[test]
+    fn changes_wait_for_the_last_deadline_and_an_available_worker() {
+        let start = Instant::now();
+        let later = start + Duration::from_millis(50);
+        let mut changes = PendingChanges::default();
+        changes.push(WatchEvent::DirtyDirs(vec!["/a".into()]), start);
+        changes.push(WatchEvent::RescanSubtree("/b".into()), later);
+        assert!(matches!(
+            changes.poll(start + WATCH_DEBOUNCE, true),
+            Some(WatchAction::RepaintAfter(delay)) if delay == later - start
+        ));
+        let due = later + WATCH_DEBOUNCE;
+        assert!(changes.poll(due, false).is_none());
+        assert!(matches!(
+            changes.poll(due, true),
+            Some(WatchAction::Submit(events)) if events.len() == 2
+        ));
+        assert!(changes.poll(due, true).is_none());
+    }
+
+    #[test]
+    fn subtree_rescans_win_regardless_of_event_order() {
+        let now = Instant::now();
+        let mut changes = PendingChanges::default();
+        changes.push(WatchEvent::RescanSubtree("/first".into()), now);
+        changes.push(
+            WatchEvent::DirtyDirs(vec!["/first".into(), "/last".into()]),
+            now,
+        );
+        changes.push(WatchEvent::RescanSubtree("/last".into()), now);
+        let Some(WatchAction::Submit(updates)) = changes.poll(now + WATCH_DEBOUNCE, true) else {
+            panic!("expected coalesced updates")
+        };
+        assert_eq!(updates.len(), 2);
+        assert!(updates.values().all(|depth| *depth == ScanDepth::Subtree));
+    }
+
+    #[test]
+    fn a_lost_root_supersedes_old_changes_and_cannot_be_postponed() {
+        let now = Instant::now();
+        let mut changes = PendingChanges::default();
+        changes.push(WatchEvent::DirtyDirs(vec!["/old".into()]), now);
+        changes.push(WatchEvent::RootChanged, now);
+        assert!(changes.poll(now, false).is_none());
+        changes.push(WatchEvent::RescanSubtree("/old".into()), now);
+        assert!(matches!(changes.poll(now, true), Some(WatchAction::Rescan)));
+        assert!(changes.poll(now, true).is_none());
     }
 }
 

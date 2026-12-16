@@ -39,9 +39,18 @@ impl Drop for Apartment {
 }
 
 #[derive(Default)]
+enum DeleteReport {
+    #[default]
+    Pending,
+    MissingDestination,
+    Destination(PathBuf),
+}
+
+#[derive(Default)]
 struct Outcome {
-    completed: bool,
-    destination: Option<PathBuf>,
+    report: DeleteReport,
+    // FinishOperations can fail after PostDeleteItem has reported a move.
+    // Keep that error independent so the destination can still be verified.
     failure: Option<HRESULT>,
 }
 
@@ -75,8 +84,10 @@ impl IFileOperationProgressSink_Impl for RecycleGuard_Impl {
             outcome.failure = Some(result);
             return Ok(());
         }
-        outcome.completed = true;
-        outcome.destination = destination.as_ref().and_then(shell_path);
+        outcome.report = destination
+            .as_ref()
+            .and_then(shell_path)
+            .map_or(DeleteReport::MissingDestination, DeleteReport::Destination);
         Ok(())
     }
     fn StartOperations(&self) -> windows::core::Result<()> {
@@ -223,6 +234,25 @@ fn source_is_gone(path: &Path) -> bool {
     matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
 }
 
+fn recycled_entry(path: PathBuf, kind: TargetKind) -> Option<FileEntry> {
+    if kind == TargetKind::File {
+        return destination_entry(path);
+    }
+    let metadata = std::fs::symlink_metadata(&path).ok()?;
+    if !metadata.is_dir() {
+        return None;
+    }
+    Some(FileEntry {
+        identity: FileIdentity::from_path(&path, &metadata).ok()?,
+        parent_identity: FileIdentity::default(),
+        parent_is_leaf: false,
+        parent: path.parent()?.into(),
+        can_trash: false,
+        size: 0,
+        path,
+    })
+}
+
 fn operation_error(error: HRESULT) -> String {
     if error == E_ACCESSDENIED
         || error == Shell::COPYENGINE_E_ACCESS_DENIED_SRC
@@ -293,39 +323,19 @@ pub(super) fn move_to_trash(
         let state = outcome.lock().unwrap_or_else(|e| e.into_inner());
         // Preserve the actual destination when Windows reports a committed move,
         // even if a late notification causes PerformOperations to return failure.
-        if let Some(file) = state
-            .destination
-            .clone()
-            .and_then(|path| {
-                if kind == TargetKind::File {
-                    destination_entry(path)
-                } else {
-                    let metadata = std::fs::symlink_metadata(&path).ok()?;
-                    if !metadata.is_dir() {
-                        return None;
-                    }
-                    Some(FileEntry {
-                        identity: FileIdentity::from_path(&path, &metadata).ok()?,
-                        parent_identity: FileIdentity::default(),
-                        parent_is_leaf: false,
-                        parent: path.parent()?.into(),
-                        can_trash: false,
-                        size: 0,
-                        path,
-                    })
-                }
-            })
-            .filter(|entry| entry.identity == expected && already_in_trash(&entry.path))
+        if let DeleteReport::Destination(destination) = &state.report
+            && let Some(file) = recycled_entry(destination.clone(), kind)
+            && file.identity == expected
+            && already_in_trash(&file.path)
+            && source_is_gone(path)
         {
-            if source_is_gone(path) {
-                return Ok(Some(file));
-            }
+            return Ok(Some(file));
         }
         if let Some(error) = state.failure {
             return Err(operation_error(error));
         }
         result.map_err(|e| operation_error(e.code()))?;
-        if aborted || !state.completed {
+        if aborted || matches!(state.report, DeleteReport::Pending) {
             return Err(operation_error(E_ABORT));
         }
         // Microsoft documents a null destination as permanent deletion. Never
@@ -337,6 +347,34 @@ pub(super) fn move_to_trash(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn callback_without_a_destination_is_distinct_from_no_callback() {
+        let outcome = Arc::new(Mutex::new(Outcome::default()));
+        let sink: IFileOperationProgressSink = RecycleGuard {
+            path: PathBuf::from(r"C:\missing"),
+            expected_identity: FileIdentity::default(),
+            kind: TargetKind::File,
+            outcome: outcome.clone(),
+        }
+        .into();
+        assert!(matches!(
+            outcome.lock().unwrap().report,
+            DeleteReport::Pending
+        ));
+        unsafe { sink.PostDeleteItem(0, None, S_OK, None) }.unwrap();
+        assert!(matches!(
+            outcome.lock().unwrap().report,
+            DeleteReport::MissingDestination
+        ));
+
+        let destination = PathBuf::from(r"C:\$Recycle.Bin\test");
+        outcome.lock().unwrap().report = DeleteReport::Destination(destination.clone());
+        unsafe { sink.FinishOperations(E_ABORT) }.unwrap();
+        let state = outcome.lock().unwrap();
+        assert_eq!(state.failure, Some(E_ABORT));
+        assert!(matches!(&state.report, DeleteReport::Destination(path) if path == &destination));
+    }
+
     #[test]
     fn recycle_guard_rejects_permanent_delete_before_touching_file() {
         let guard = RecycleGuard {

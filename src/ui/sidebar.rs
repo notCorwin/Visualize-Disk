@@ -64,7 +64,7 @@ impl App {
         let split = top + if dense { 112. } else { 128. };
         let bottom = rect.bottom() - 8.;
         let inset = Rect::from_min_max(pos2(left, top), pos2(right, split));
-        self.summary(ui, inset, self.stats.as_ref()?);
+        self.summary(ui, inset, self.stats()?);
         p.hline(left..=right, split, Stroke::new(1., LINE));
 
         let header_y = split + if dense { 24. } else { 28. };
@@ -83,8 +83,7 @@ impl App {
         let submitted = self.search_field(ui, search_rect);
 
         let scene = self.ui_scene.as_ref()?;
-        let stats = self.stats.as_ref()?;
-        let total = scene.mode.total(stats);
+        let total = scene.mode.total(&scene.stats);
         let filtered = !self.view.search.trim().is_empty();
         let rows = if filtered {
             self.view
@@ -95,7 +94,7 @@ impl App {
         };
         if submitted {
             self.selected = rows.first().copied();
-            self.view.scroll_to_top = true;
+            self.view.scroll = ScrollTarget::Top;
         } else if filtered && self.selected.is_some_and(|id| !rows.contains(&id)) {
             self.selected = None;
         }
@@ -148,7 +147,7 @@ impl App {
                         i.saturating_add_signed(direction).min(rows.len() - 1)
                     });
                 self.selected = Some(rows[index]);
-                self.view.scroll_to_selection = true;
+                self.view.scroll = ScrollTarget::Selection;
             }
         }
 
@@ -160,13 +159,14 @@ impl App {
         list_ui.set_clip_rect(list.intersect(ui.clip_rect()));
         list_ui.spacing_mut().item_spacing.y = 2.;
         let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
-        if std::mem::take(&mut self.view.scroll_to_top) {
+        let target = std::mem::take(&mut self.view.scroll);
+        if matches!(target, ScrollTarget::Top) {
             scroll = scroll.vertical_scroll_offset(0.);
         }
         let row_height = if dense { 48. } else { 52. };
         let mut row_hovered = None;
         scroll.show_rows(&mut list_ui, row_height, rows.len(), |ui, range| {
-            if std::mem::take(&mut self.view.scroll_to_selection)
+            if matches!(target, ScrollTarget::Selection)
                 && let Some(index) = rows.iter().position(|&id| Some(id) == self.selected)
             {
                 let dy = (index as f32 - range.start as f32)
@@ -315,7 +315,7 @@ impl App {
         if response.changed() {
             self.selected = None;
             self.view.matches = None;
-            self.view.scroll_to_top = true;
+            self.view.scroll = ScrollTarget::Top;
         }
         if !self.view.search.is_empty() {
             if Button::new(Icon::Close, "清空搜索", Style::Quiet)
