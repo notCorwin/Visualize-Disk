@@ -63,6 +63,114 @@ fn tile_id(app: &App, name: &str) -> NodeId {
 }
 
 #[test]
+fn file_labels_keep_directory_context_and_whole_graphemes() {
+    use unicode_segmentation::UnicodeSegmentation as _;
+    let fit = |text: &str, limit| {
+        fit_file_text(text, |s| {
+            (s.graphemes(true).count() <= limit).then(|| s.to_owned())
+        })
+        .unwrap_or_default()
+    };
+    let path = |s: &str| s.replace('/', std::path::MAIN_SEPARATOR_STR);
+    let full = path("/Users/lin/工作/图册");
+    assert_eq!(fit(&full, 40), full);
+    assert_eq!(fit(&full, 7), path("…/工作/图册"));
+    assert_eq!(fit(&full, 4), path("…/图册"));
+    assert_eq!(fit(&full, 2), "图册");
+    assert_eq!(fit("Daybreak.mp4", 9), "Day…k.mp4");
+    assert_eq!(fit("e\u{301}银河系图册👩‍💻", 3), "e\u{301}…👩‍💻");
+    assert_eq!(fit("图册", 0), "");
+}
+
+#[test]
+fn narrow_inspector_keeps_the_parent_visible_and_copies_the_full_path() {
+    let (mut app, ctx) = workspace();
+    let id = tile_id(&app, "a");
+    let path = format!("/{}上海自然博物馆/设计终稿", "项目资料/".repeat(16))
+        .replace('/', std::path::MAIN_SEPARATOR_STR);
+    app.ui_scene
+        .as_mut()
+        .unwrap()
+        .tiles
+        .get_mut(&id)
+        .unwrap()
+        .path = path.clone().into();
+    app.selected = Some(id);
+    let output = frame(&mut app, &ctx, vec![Event::Copy]);
+    let bottom = app.canvas_rect.unwrap().bottom();
+    assert!(output.shapes.iter().any(|shape| {
+        matches!(&shape.shape, egui::Shape::Text(t) if t.pos.y > bottom
+            && t.galley.text().ends_with("上海自然博物馆"))
+    }));
+    assert!(
+        output
+            .platform_output
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd, OutputCommand::CopyText(text) if text == &path))
+    );
+}
+
+#[test]
+fn inspector_keeps_the_path_and_actions_separate_at_high_zoom() {
+    let (mut app, ctx) = workspace();
+    app.selected = Some(tile_id(&app, "a"));
+    let trash = if app.selected_tile().unwrap().trash_allowed() {
+        format!("移到{}", platform::TRASH_NAME)
+    } else {
+        "受保护的项目".to_owned()
+    };
+    for zoom in [1., 1.5, 2., 2.5, 3., 5.] {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(860., 560.) / zoom);
+        let rect = Workspace::new(screen, false).inspector;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.inspector(ui, rect, None, None);
+            let mut edge = rect.left();
+            for label in [
+                "selection_path",
+                "复制路径",
+                platform::REVEAL_LABEL,
+                &trash,
+                "取消选择",
+            ] {
+                let hit = ctx
+                    .read_response(ui.make_persistent_id(label))
+                    .unwrap()
+                    .rect;
+                assert!(
+                    hit.left() >= edge - 0.01 && rect.contains_rect(hit),
+                    "{label} at {zoom}×"
+                );
+                assert!(hit.width() >= 20., "{label} at {zoom}×");
+                edge = hit.right();
+            }
+        });
+        out.textures_delta.clear();
+    }
+}
+
+#[test]
+fn rank_values_and_shares_align_on_the_right() {
+    let (mut app, ctx) = workspace();
+    let output = frame(&mut app, &ctx, vec![]);
+    let right = app.canvas_rect.unwrap().right();
+    let edges: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(t)
+                if t.pos.x > right && matches!(t.galley.text(), "1000 B" | "50.0%") =>
+            {
+                Some(t.pos.x + t.galley.rect.right())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(edges.len(), 4);
+    assert!(edges.iter().all(|x| (x - edges[0]).abs() <= 1.));
+}
+
+#[test]
 fn selecting_a_row_or_a_tile_keeps_the_map_still_and_copies_the_right_path() {
     let (mut app, ctx) = workspace();
     let bounds = app.canvas_rect.unwrap();
@@ -227,19 +335,25 @@ fn arrows_follow_the_ranking_and_search_glass_focuses_the_full_field() {
         .rect;
     assert!(search.height() >= 33.);
     let output = frame(&mut app, &ctx, vec![]);
-    let hint = output
-        .shapes
-        .iter()
-        .find_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) if text.galley.text() == "搜索图块名称或路径" => {
+    let shortcut = if cfg!(target_os = "macos") {
+        "⌘F"
+    } else {
+        "Ctrl F"
+    };
+    let bounds = |output: &FullOutput, label: &str| {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => {
                 Some(text.galley.rect.translate(text.pos.to_vec2()))
             }
             _ => None,
         })
-        .unwrap();
+    };
+    let hint = bounds(&output, "搜索名称或路径").unwrap();
     assert!(hint.left() >= search.left() + 28. && (hint.center().y - search.center().y).abs() < 3.);
+    assert!(bounds(&output, shortcut).unwrap().left() > hint.right());
     click(&mut app, &ctx, search.left_center() + vec2(15., 0.));
     assert!(ctx.text_edit_focused());
+    assert!(bounds(&frame(&mut app, &ctx, vec![]), shortcut).is_none());
 }
 
 #[test]
@@ -490,5 +604,38 @@ mod macos_titlebar {
         frame(&mut app, &ctx, vec![]);
         let down = frame(&mut app, &ctx, pointer(pos2(440., 28.), true));
         assert!(sent(&down, ViewportCommand::StartDrag));
+    }
+
+    #[test]
+    fn permission_actions_can_be_scrolled_into_view_at_high_zoom() {
+        let mut app = App::default();
+        app.access = Access::Denied;
+        let ctx = Context::default();
+        configure(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(860., 560.) / 2.5);
+        let mut draw = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.ui_root(ui, None));
+            out.textures_delta.clear();
+            ["打开系统设置", "重新检查"].iter().all(|label| {
+                out.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == *label
+                        && shape.clip_rect.intersect(screen).contains_rect(t.galley.rect.translate(t.pos.to_vec2())))
+                })
+            })
+        };
+        assert!(!draw(vec![Event::PointerMoved(screen.center())]));
+        draw(vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0., -600.),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: Modifiers::NONE,
+        }]);
+        assert!((0..20).any(|_| draw(vec![])));
     }
 }

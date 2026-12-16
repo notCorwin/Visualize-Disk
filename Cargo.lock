@@ -2307,6 +2307,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "pollster",
  "rayon",
+ "unicode-segmentation",
  "wgpu",
  "windows",
  "windows-core",

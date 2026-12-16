@@ -29,21 +29,21 @@ fn label(p: &Painter, rect: Rect, tile: &TileInfo, mode: LayoutMode) {
     let roomy = rect.width() >= 160. && rect.height() >= 100.;
     let narrow = rect.width() < 94.;
     let pad = if roomy {
-        15.
+        16.
     } else if narrow {
-        7.
+        8.
     } else {
-        10.
+        12.
     };
     let text = rect.shrink(pad);
     let double = rect.height() >= 56.;
     let y = if double {
-        text.top() + 9.
+        text.top() + 8.
     } else {
         rect.center().y
     };
     let font = strong(if roomy {
-        15.
+        14.
     } else if narrow {
         12.
     } else {
@@ -55,16 +55,16 @@ fn label(p: &Painter, rect: Rect, tile: &TileInfo, mode: LayoutMode) {
             || p.layout_no_wrap(name.to_string(), font.clone(), INK)
                 .size()
                 .x
-                + 21.
+                + 24.
                 <= text.width());
-    let offset = if has_icon { 21. } else { 0. };
+    let offset = if has_icon { 24. } else { 0. };
     if has_icon {
         tile.icon()
             .draw(p, pos2(text.left() + 8., y), 16., INK.gamma_multiply(0.85));
     }
-    line(
+    file_line(
         p,
-        at(text.left() + offset, y, text.width() - offset, 22.),
+        at(text.left() + offset, y, text.width() - offset, 20.),
         &name,
         font,
         INK,
@@ -72,12 +72,10 @@ fn label(p: &Painter, rect: Rect, tile: &TileInfo, mode: LayoutMode) {
     if double {
         let font = if roomy {
             strong(20.)
-        } else if narrow {
-            FontId::proportional(11.5)
         } else {
-            FontId::proportional(12.5)
+            FontId::proportional(12.)
         };
-        let metric_y = y + if roomy { 27. } else { 18. };
+        let metric_y = y + if roomy { 28. } else { 20. };
         let metric = tile.metric(mode);
         let width = p.layout_no_wrap(metric.clone(), font.clone(), INK).size().x;
         let metric = if width <= text.width() {
@@ -95,11 +93,11 @@ fn label(p: &Painter, rect: Rect, tile: &TileInfo, mode: LayoutMode) {
                     text.left(),
                     metric_y,
                     text.width(),
-                    if roomy { 30. } else { 20. },
+                    if roomy { 28. } else { 20. },
                 ),
                 &metric,
                 font,
-                INK.gamma_multiply(0.9),
+                INK,
             );
         }
     }
@@ -147,22 +145,25 @@ fn region_labels(
         if readable.clone().map(|(_, tile)| tile.area()).sum::<f32>() > r.area() * 0.35 {
             continue;
         }
-        let mut value = match scene.mode {
-            LayoutMode::Size => format!("共 {}", bytes(region.weight)),
-            LayoutMode::FileCount => format!("共 {} 个文件", number(region.weight)),
-        };
         let measure = |text: &str, font| p.layout_no_wrap(text.into(), font, TEXT).size().x;
+        let available = r.width() - 16.;
+        let name_font = strong(13.);
         let value_font = FontId::proportional(12.);
-        let available = r.width() - 12.;
-        if measure(&value, value_font.clone()) + 48. > available {
-            value = match scene.mode {
-                LayoutMode::Size => bytes(region.weight),
-                LayoutMode::FileCount => number(region.weight),
-            };
+        let mut value = match scene.mode {
+            LayoutMode::Size => bytes(region.weight),
+            LayoutMode::FileCount => format!("{} 个文件", number(region.weight)),
+        };
+        if scene.mode == LayoutMode::FileCount
+            && measure(&value, value_font.clone()) + 24. > available
+        {
+            value = number(region.weight);
         }
         let value_width = measure(&value, value_font.clone());
+        if value_width + 24. > available {
+            continue;
+        }
         let full = region.label.to_string_lossy();
-        let name = if measure(&full, strong(14.)) + 48. <= available {
+        let name = if measure(&full, name_font.clone()) + 24. <= available {
             full
         } else {
             region
@@ -171,17 +172,19 @@ fn region_labels(
                 .unwrap_or_default()
                 .to_string_lossy()
         };
-        let label_width = measure(&name, strong(14.));
-        let icon = value_width.max(label_width.min(62.)) + 48. <= available;
-        let leading = if icon { 36. } else { 11. };
-        let width = (label_width.max(value_width) + leading + 12.)
-            .max(111.)
-            .min(available);
-        let text_width = width - leading - 10.;
-        if value_width > text_width {
-            continue;
-        }
-        let badge = Rect::from_center_size(r.center(), vec2(width, 54.));
+        let label_width = measure(&name, name_font.clone());
+        // A one-line caption leaves more small tiles exposed. Only stack the
+        // label and value when there isn't room to read both at full size.
+        let inline = label_width + value_width + 36. <= available;
+        let content = if inline {
+            label_width + 12. + value_width
+        } else {
+            label_width.max(value_width)
+        };
+        let icon = content + 48. <= available;
+        let leading = if icon { 36. } else { 12. };
+        let width = (content + leading + 12.).min(available);
+        let badge = Rect::from_center_size(r.center(), vec2(width, if inline { 32. } else { 48. }));
         if readable
             .into_iter()
             .any(|(_, tile)| tile.intersects(badge.expand(4.)))
@@ -190,25 +193,21 @@ fn region_labels(
         }
         let color = region_color(r, region.hue, &labeled);
         labeled.push((r, color));
-        let obscured = pointer.is_some_and(|pos| badge.expand(18.).contains(pos))
+        let obscured = pointer.is_some_and(|pos| badge.expand(16.).contains(pos))
             || active.is_some_and(|pos| badge.expand(8.).contains(pos));
-        let fade = p.ctx().animate_bool_with_time(
-            egui::Id::unique(("context", region.id)),
-            !obscured,
-            0.12,
-        );
+        let fade = p
+            .ctx()
+            .animate_bool_responsive(egui::Id::unique(("context", region.id)), !obscured);
         let inspecting =
             pointer.is_some_and(|pos| r.contains(pos)) || active.is_some_and(|pos| r.contains(pos));
-        let inspected = p.ctx().animate_bool_with_time(
-            egui::Id::unique(("inspect", region.id)),
-            inspecting,
-            0.15,
-        );
+        let inspected = p
+            .ctx()
+            .animate_bool_responsive(egui::Id::unique(("inspect", region.id)), inspecting);
         p.rect(
             r.shrink(1.),
             6.,
-            color.gamma_multiply(0.69 - 0.5 * inspected),
-            Stroke::new(1.8, BG),
+            color.gamma_multiply(0.56 - 0.44 * inspected),
+            Stroke::new(2., BG),
             StrokeKind::Inside,
         );
         if fade < 0.01 {
@@ -218,26 +217,34 @@ fn region_labels(
         tag.set_opacity(fade);
         tag.rect(
             badge,
-            9.,
-            BG.gamma_multiply(0.9),
-            Stroke::new(1., Color32::from_white_alpha(35)),
+            8.,
+            BG.gamma_multiply(0.94),
+            Stroke::new(1., Color32::from_white_alpha(24)),
             StrokeKind::Inside,
         );
         if icon {
-            Icon::Stack.draw(&tag, badge.left_center() + vec2(19., 0.), 17., color);
+            Icon::Stack.draw(&tag, badge.left_center() + vec2(20., 0.), 16., color);
         }
         let x = badge.left() + leading;
+        let y = badge.center().y;
+        let offset = if inline { 0. } else { 8. };
+        let text_width = if inline {
+            label_width
+        } else {
+            width - leading - 12.
+        };
         line(
             &tag,
-            at(x, badge.center().y - 9., text_width, 20.),
+            at(x, y - offset, text_width, 20.),
             &name,
-            strong(14.),
+            name_font,
             TEXT,
         );
-        line(
-            &tag,
-            at(x, badge.center().y + 10., text_width, 18.),
-            &value,
+        let value_x = if inline { x + label_width + 12. } else { x };
+        tag.text(
+            pos2(value_x, y + offset),
+            Align2::LEFT_CENTER,
+            value,
             value_font,
             MUTED,
         );
@@ -365,7 +372,7 @@ impl App {
         }
         if let Some(tile) = hovered.and_then(|id| scene.tiles.get(&id)) {
             response.ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-            show_tile_tooltip(response, tile, scene.mode);
+            show_tile_tooltip(response, tile, scene.mode, None);
         }
     }
 
@@ -377,14 +384,14 @@ impl App {
         progress: Option<ScanProgress>,
     ) {
         let p = ui.painter_at(rect);
-        let x = rect.left() + 2.;
+        let x = rect.left();
         let y = rect.center().y;
         let mode = self.displayed_mode();
         let selected = self.selected_tile();
         let tile = selected.or_else(|| self.ui_scene.as_ref()?.tiles.get(&hovered?));
-        let icon_bg = at(x, y, 38., 38.);
-        let start = x + 51.;
+        let icon_bg = at(x, y, 40., 40.);
         let Some(tile) = tile else {
+            let start = x + 52.;
             let (icon, heading, caption) = if let Some(progress) = progress {
                 let live = if self.is_streaming_scan() {
                     "正在扫描系统盘"
@@ -423,41 +430,47 @@ impl App {
             icon.draw(
                 &p,
                 icon_bg.center(),
-                21.,
+                18.,
                 if self.partial_scan && progress.is_none() {
                     WARNING
                 } else {
                     MUTED
                 },
             );
-            p.text(
-                pos2(start, y - 10.),
-                Align2::LEFT_CENTER,
+            line(
+                &p,
+                at(start, y - 10., rect.right() - start, 20.),
                 heading,
                 strong(14.),
                 TEXT,
             );
             line(
                 &p,
-                at(start, y + 11., rect.width() - 60., 20.),
+                at(start, y + 10., rect.width() - 60., 20.),
                 &caption,
-                FontId::proportional(12.5),
+                FontId::proportional(13.),
                 MUTED,
             );
             if rect.width() > 600. && progress.is_none() {
-                let hint = p.text(
-                    pos2(rect.right() - 3., y),
+                p.text(
+                    pos2(rect.right(), y),
                     Align2::RIGHT_CENTER,
-                    "单击图块查看详情",
+                    "点选图块查看详情",
                     FontId::proportional(13.),
                     SUBTLE,
                 );
-                Icon::Pointer.draw(&p, hint.left_center() - vec2(14., 0.), 16., SUBTLE);
             }
             return;
         };
-        p.rect_filled(icon_bg, 10., tile.color.gamma_multiply(0.15));
-        tile.icon().draw(&p, icon_bg.center(), 23., tile.color);
+        // At high zoom the four actions still need separate hit targets.
+        let narrow = rect.width() < 376.;
+        let start = if narrow {
+            x
+        } else {
+            p.rect_filled(icon_bg, 10., RAISED);
+            tile.icon().draw(&p, icon_bg.center(), 18., tile.color);
+            x + 52.
+        };
         let mut right = rect.right();
         let mut clear = false;
         let mut reveal = false;
@@ -465,6 +478,8 @@ impl App {
         let mut copy = false;
         if selected.is_some() {
             let compact = rect.width() < 760.;
+            let gap = if narrow { 4. } else { 8. };
+            let side = ((rect.width() - 52.) / 4. - gap).clamp(20., 32.);
             let can_trash = tile.trash_allowed();
             let deleting = self.trash_rx.is_some() || self.is_streaming_scan() || self.partial_scan;
             let trash_label = format!("移到{}", platform::TRASH_NAME);
@@ -473,13 +488,13 @@ impl App {
                 let response = Button::new(icon, label, style)
                     .compact(width < 50.)
                     .enabled(enabled)
-                    .show(ui, at(right, y, width, 34.))
+                    .show(ui, at(right, y, width, 32.))
                     .on_hover_text(hint);
-                right -= 8.;
+                right -= gap;
                 enabled && response.clicked()
             };
             clear = button(
-                30.,
+                side,
                 Icon::Close,
                 "取消选择",
                 Style::Quiet,
@@ -493,14 +508,14 @@ impl App {
                 ));
                 let action = format!("{trash_label}  {shortcut}");
                 let hint = if self.is_streaming_scan() {
-                    "首次扫描结束后可移走此项"
+                    "首次扫描完成后可移动此项"
                 } else if self.partial_scan {
                     "请先重新扫描，确认项目完整"
                 } else {
                     &action
                 };
                 trash = button(
-                    if compact { 36. } else { 114. },
+                    if compact { side } else { 116. },
                     Icon::Trash,
                     &trash_label,
                     Style::Danger,
@@ -509,7 +524,7 @@ impl App {
                 );
             } else {
                 button(
-                    34.,
+                    side,
                     Icon::Lock,
                     "受保护的项目",
                     Style::Quiet,
@@ -518,7 +533,7 @@ impl App {
                 );
             }
             reveal = button(
-                if compact { 36. } else { 148. },
+                if compact { side } else { 148. },
                 Icon::Open,
                 platform::REVEAL_LABEL,
                 Style::Filled,
@@ -529,14 +544,16 @@ impl App {
                 .ctx()
                 .format_shortcut(&egui::KeyboardShortcut::new(Modifiers::COMMAND, Key::C));
             copy = button(
-                34.,
+                side,
                 Icon::Copy,
                 "复制路径",
                 Style::Quiet,
                 true,
                 &format!("复制完整路径  {shortcut}"),
             );
-            right -= 12.;
+            if !narrow {
+                right -= 12.;
+            }
         }
 
         let total = self.stats.as_ref().map_or(0, |s| mode.total(s));
@@ -552,41 +569,59 @@ impl App {
         } else {
             share
         };
-        let value = p.text(
-            pos2(right, y - 10.),
-            Align2::RIGHT_CENTER,
-            primary,
-            strong(15.),
-            TEXT,
-        );
-        let ratio = p.text(
-            pos2(right, y + 11.),
-            Align2::RIGHT_CENTER,
-            secondary,
-            FontId::proportional(12.5),
-            MUTED,
-        );
-        let width = value.left().min(ratio.left()) - start - 18.;
-        line(
+        let inline_metrics = right - start >= 184.;
+        let width = if inline_metrics {
+            let value = p.text(
+                pos2(right, y - 10.),
+                Align2::RIGHT_CENTER,
+                primary,
+                strong(14.),
+                TEXT,
+            );
+            let ratio = p.text(
+                pos2(right, y + 10.),
+                Align2::RIGHT_CENTER,
+                &secondary,
+                FontId::proportional(13.),
+                MUTED,
+            );
+            value.left().min(ratio.left()) - start - 16.
+        } else {
+            // The tooltip still includes both metrics.
+            right - start
+        };
+        file_line(
             &p,
-            at(start, y - 10., width, 23.),
+            at(start, y - 10., width, 20.),
             &tile.name(),
-            strong(15.),
+            strong(14.),
             TEXT,
         );
-        line(
-            &p,
-            at(start, y + 11., width, 20.),
-            &tile.path.to_string_lossy(),
-            FontId::proportional(12.5),
-            MUTED,
-        );
+        // The name already has its own line. In a narrow inspector, reserve
+        // the second line for the directory instead of repeating that name.
+        let font = FontId::proportional(13.);
+        let mut path = tile.path.to_string_lossy();
+        if let Some(parent) = tile.path.parent()
+            && !parent.as_os_str().is_empty()
+            && p.layout_no_wrap(path.to_string(), font.clone(), MUTED)
+                .size()
+                .x
+                > width
+        {
+            path = parent.to_string_lossy();
+        }
+        file_line(&p, at(start, y + 10., width, 20.), &path, font, MUTED);
         let path_response = ui.interact(
-            at(start, y, width.max(1.), 48.),
+            at(start, y, width.max(1.), rect.height().min(48.)),
             ui.make_persistent_id("selection_path"),
             Sense::hover(),
         );
-        show_tile_tooltip(&path_response, tile, mode);
+        show_tile_tooltip(
+            &path_response,
+            tile,
+            mode,
+            (!inline_metrics).then_some(&secondary),
+        );
         let id = tile.id;
         if clear {
             self.selected = None;
@@ -658,7 +693,12 @@ pub(crate) fn tooltip_size(size: u64, folder: bool) -> String {
     }
 }
 
-fn show_tile_tooltip(response: &egui::Response, tile: &TileInfo, mode: LayoutMode) {
+fn show_tile_tooltip(
+    response: &egui::Response,
+    tile: &TileInfo,
+    mode: LayoutMode,
+    detail: Option<&str>,
+) {
     if !response.enabled()
         || tooltip_pointer(response).is_none()
         || (!response.is_tooltip_open() && !egui::Tooltip::should_show_tooltip(response, true))
@@ -677,10 +717,14 @@ fn show_tile_tooltip(response: &egui::Response, tile: &TileInfo, mode: LayoutMod
             .x
     });
     let width = natural.clamp(220.0, 360.0).min(available);
-    let metric = match mode {
+    let mut metric = match mode {
         LayoutMode::Size => tooltip_size(tile.size, tile.is_folder),
         LayoutMode::FileCount => tile.metric(mode),
     };
+    if let Some(detail) = detail {
+        metric.push_str("  ·  ");
+        metric.push_str(detail);
+    }
     egui::Tooltip::for_widget(response)
         .at_pointer()
         .width(width)

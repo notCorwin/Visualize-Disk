@@ -12,22 +12,9 @@ pub(super) fn progress_line(ui: &Ui, rect: Rect) {
     ui.ctx().request_repaint_after(Duration::from_millis(33));
 }
 
-fn glow(p: &Painter, center: Pos2, radius: f32) {
-    let mut mesh = Mesh::default();
-    mesh.colored_vertex(center, Color32::from_rgb(20, 53, 64));
-    for i in 0..48 {
-        mesh.colored_vertex(
-            center + Vec2::angled(i as f32 * std::f32::consts::TAU / 48.) * radius,
-            BG,
-        );
-        mesh.add_triangle(0, i + 1, (i + 1) % 48 + 1);
-    }
-    p.add(Shape::mesh(mesh));
-}
-
 /// A small isometric version of the treemap. The same drawing is used for
 /// first launch and the short wait before the streaming raster arrives.
-fn illustration(p: &Painter, center: Pos2, width: f32, lift: f32) {
+fn illustration(p: &Painter, center: Pos2, width: f32) {
     let scale = width / 320.;
     let project = |x: f32, y: f32, z: f32| center + vec2(x - y, (x + y - 160.) * 0.52 + z) * scale;
     let corners = |x: f32, y: f32, w: f32, h: f32, z: f32| {
@@ -42,11 +29,8 @@ fn illustration(p: &Painter, center: Pos2, width: f32, lift: f32) {
         let z = layer * 30. - 20.;
         let a = corners(0., 0., 160., 160., z);
         let b = corners(0., 0., 160., 160., z + 11.);
-        let rim = Color32::from_rgb(49, 77, 98);
-        for (i, j, fill) in [
-            (1, 2, Color32::from_rgb(16, 32, 49)),
-            (2, 3, Color32::from_rgb(23, 43, 62)),
-        ] {
+        let rim = Color32::from_rgb(63, 69, 77);
+        for (i, j, fill) in [(1, 2, PANEL), (2, 3, RAISED)] {
             p.add(Shape::convex_polygon(
                 vec![a[i], a[j], b[j], b[i]],
                 fill,
@@ -55,7 +39,7 @@ fn illustration(p: &Painter, center: Pos2, width: f32, lift: f32) {
         }
         p.add(Shape::convex_polygon(
             a.to_vec(),
-            Color32::from_rgb(18, 35, 51),
+            HOVER,
             Stroke::new(1., rim),
         ));
         for x in [11., 17., 23.] {
@@ -82,7 +66,7 @@ fn illustration(p: &Painter, center: Pos2, width: f32, lift: f32) {
         (107., 77., 53., 83., 12., blue),
     ] {
         let lower = corners(x + 2., y + 2., w - 4., h - 4., -21.);
-        let top = corners(x + 2., y + 2., w - 4., h - 4., -21. - z - lift);
+        let top = corners(x + 2., y + 2., w - 4., h - 4., -24. - z);
         let shade = |f: f32| {
             Color32::from_rgb(
                 (color.r() as f32 * f) as u8,
@@ -112,7 +96,7 @@ fn illustration(p: &Painter, center: Pos2, width: f32, lift: f32) {
 }
 
 impl App {
-    pub(super) fn access_screen(&mut self, ui: &Ui) {
+    pub(super) fn access_screen(&mut self, ui: &mut Ui) {
         let area = ui.max_rect();
         let center = area.center();
         let p = ui.painter();
@@ -123,116 +107,131 @@ impl App {
             } else {
                 "未能完成启动检查"
             };
-            illustration(p, center - vec2(0., 64.), 144., 0.);
+            illustration(p, center - vec2(0., 64.), 144.);
             p.text(
                 center + vec2(0., 32.),
                 Align2::CENTER_CENTER,
                 title,
-                strong(21.),
+                strong(20.),
                 TEXT,
             );
             if !pending
                 && Button::new(Icon::Refresh, "重新检查", Style::Filled)
-                    .show(ui, at(center.x - 66., center.y + 88., 132., 38.))
+                    .show(ui, at(center.x - 68., center.y + 88., 136., 40.))
                     .clicked()
             {
                 self.start();
             }
             return;
         }
-        let half = (area.width() * 0.46).min(440.);
-        let art = center - vec2(half * 0.59, 0.);
-        let x = center.x - 10.;
-        glow(p, art, half * 0.95);
-        for row in -11..=11 {
-            for col in -11..=11 {
-                let offset = vec2(col as f32, row as f32);
-                let fade = (1. - offset.length() / 11.).max(0.);
-                if fade > 0. {
-                    p.circle_filled(art + offset * 21., 1., MUTED.gamma_multiply(0.46 * fade));
-                }
-            }
-        }
-        illustration(p, art, half * 0.77, 3.);
-        let badge = art + vec2(half * 0.238, half * 0.145);
-        p.circle_filled(badge, 36., BG);
-        p.circle(badge, 30., RAISED, Stroke::new(1.4, LINE));
-        Icon::Lock.draw(p, badge, 30., ACCENT);
-        let base = center.y - 164.;
-        logo(p, at(x, base + 13., 25., 25.));
-        p.text(
-            pos2(x + 36., base + 13.),
-            Align2::LEFT_CENTER,
-            "Visualize Disk",
-            strong(17.),
-            TEXT,
-        );
+        let show_art = area.width() >= 800. && area.height() >= 440.;
+        let width = (area.width() - 32.).clamp(1., 384.);
+        let left = if show_art {
+            let size = (area.width() * 0.34).min(320.);
+            let art = center - vec2(size * 0.76, 0.);
+            illustration(p, art, size);
+            let badge = art + vec2(size * 0.31, size * 0.19);
+            p.circle_filled(badge, 32., BG);
+            p.circle(badge, 28., RAISED, Stroke::new(1., LINE));
+            Icon::Lock.draw(p, badge, 24., ACCENT);
+            center.x
+        } else {
+            center.x - width / 2.
+        };
+        // At large UI zoom the instructions wrap and scroll below the native controls.
+        let top = (center.y - 160.).max(Workspace::toolbar_rect(area).bottom() + 8.);
+        let column = Rect::from_min_max(pos2(left, top), pos2(left + width, area.bottom() - 12.));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(column), |ui| {
+            ui.spacing_mut().item_spacing = vec2(12., 0.);
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    self.access_instructions(ui);
+                });
+        });
+    }
+
+    fn access_instructions(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            let mark = ui.allocate_space(Vec2::splat(24.)).1;
+            logo(ui.painter(), mark);
+            ui.label(RichText::new("Visualize Disk").font(strong(16.)));
+        });
+        ui.add_space(28.);
         let heading = if self.access == Access::Denied {
             "需要完全磁盘访问权限"
         } else {
             "无法确认磁盘访问权限"
         };
-        p.text(
-            pos2(x, base + 80.),
-            Align2::LEFT_CENTER,
-            heading,
-            strong(28.),
-            TEXT,
+        let size = if ui.available_width() >= 300. {
+            28.
+        } else {
+            20.
+        };
+        ui.label(RichText::new(heading).font(strong(size)));
+        ui.add_space(8.);
+        ui.label(
+            RichText::new("授权后，磁盘图会包含受保护文件夹中的内容")
+                .size(14.)
+                .color(MUTED),
         );
-        p.text(
-            pos2(x, base + 124.),
-            Align2::LEFT_CENTER,
-            "允许读取受保护的文件夹，才能绘制完整的磁盘图。",
-            FontId::proportional(15.),
-            MUTED,
-        );
-        for (n, y, first, second) in [
+        ui.add_space(28.);
+        for (number, title, detail) in [
             (
                 "1",
-                base + 176.,
-                "在「隐私与安全性」中打开「完全磁盘访问权限」",
-                "点「+」添加 Visualize Disk，然后打开它的开关。",
+                "在「隐私与安全性」中选「完全磁盘访问权限」",
+                "点「+」添加 Visualize Disk 并打开开关",
             ),
             (
                 "2",
-                base + 238.,
-                "回到这里，点击「重新检查」",
-                "如果 macOS 提示退出，请重新打开应用。",
+                "返回应用，点「重新检查」",
+                "如果 macOS 提示退出，请重新打开应用",
             ),
         ] {
-            p.circle_filled(pos2(x + 11., y), 11., RAISED);
-            p.text(
-                pos2(x + 11., y),
-                Align2::CENTER_CENTER,
-                n,
-                strong(13.),
-                ACCENT,
-            );
-            p.text(
-                pos2(x + 35., y),
-                Align2::LEFT_CENTER,
-                first,
-                strong(14.),
-                TEXT,
-            );
-            p.text(
-                pos2(x + 35., y + 23.),
-                Align2::LEFT_CENTER,
-                second,
-                FontId::proportional(13.),
-                MUTED,
-            );
+            ui.horizontal_top(|ui| {
+                let badge = ui.allocate_space(Vec2::splat(20.)).1;
+                ui.painter().circle_filled(badge.center(), 10., RAISED);
+                ui.painter().text(
+                    badge.center(),
+                    Align2::CENTER_CENTER,
+                    number,
+                    FontId::monospace(12.),
+                    MUTED,
+                );
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(title).font(strong(14.)));
+                    ui.add_space(4.);
+                    ui.label(RichText::new(detail).size(13.).color(MUTED));
+                });
+            });
+            ui.add_space(20.);
         }
-        let y = base + 322.;
+        ui.add_space(12.);
+        let width = ui.available_width();
+        let stacked = width < 296.;
+        let row = ui
+            .allocate_space(vec2(width, if stacked { 92. } else { 40. }))
+            .1;
+        let open = at(
+            row.left(),
+            row.top() + 20.,
+            if stacked { width } else { 160. },
+            40.,
+        );
+        let retry = if stacked {
+            open.translate(vec2(0., 52.))
+        } else {
+            at(open.right() + 12., open.center().y, 124., 40.)
+        };
         if Button::new(Icon::ArrowUpRight, "打开系统设置", Style::Primary)
             .enabled(self.reveal_rx.is_none())
-            .show(ui, at(x, y, 166., 42.))
+            .show(ui, open)
             .clicked()
         {
             self.open_permissions();
         }
         if Button::new(Icon::Refresh, "重新检查", Style::Filled)
-            .show(ui, at(x + 178., y, 126., 42.))
+            .show(ui, retry)
             .clicked()
         {
             self.start();
@@ -246,10 +245,7 @@ impl App {
         let stopped = !loading && self.stats.is_none();
         let counts = self.displayed_mode() == LayoutMode::FileCount;
         if loading {
-            let lift = (ui.input(|i| i.time) * 3.).sin() as f32 * 5. + 5.;
-            glow(&p, center - vec2(0., 48.), 255.);
-            illustration(&p, center - vec2(0., 55.), 176., lift);
-            ui.ctx().request_repaint_after(Duration::from_millis(33));
+            illustration(&p, center - vec2(0., 56.), 176.);
             let (title, detail) = if let Some(progress) = progress {
                 (
                     "正在扫描系统盘",
@@ -266,7 +262,7 @@ impl App {
                 center + vec2(0., 54.),
                 Align2::CENTER_CENTER,
                 title,
-                strong(22.),
+                strong(20.),
                 TEXT,
             );
             p.text(
@@ -280,19 +276,15 @@ impl App {
         }
 
         let (title, icon, detail) = if stopped {
-            ("扫描已停止", Icon::Stop, "重新扫描系统盘以查看文件分布。")
+            ("扫描已停止", Icon::Stop, "重新扫描系统盘以查看文件分布")
         } else if counts {
             (
                 "没有可统计的文件夹",
                 Icon::Folder,
-                "此视图只统计不含子文件夹的目录。",
+                "此视图只统计不含子文件夹的目录",
             )
         } else {
-            (
-                "没有可显示的文件",
-                Icon::Disk,
-                "未在系统盘中找到可读取的文件。",
-            )
+            ("没有可显示的文件", Icon::Disk, "系统盘中没有可读取的文件")
         };
         let pos = center - vec2(0., 48.);
         p.circle_filled(pos, 32., RAISED);
@@ -301,19 +293,19 @@ impl App {
             center + vec2(0., 20.),
             Align2::CENTER_CENTER,
             title,
-            strong(22.),
+            strong(20.),
             TEXT,
         );
         p.text(
-            center + vec2(0., 55.),
+            center + vec2(0., 56.),
             Align2::CENTER_CENTER,
             detail,
             FontId::proportional(14.),
             MUTED,
         );
-        let button = at(center.x - 76., center.y + 110., 152., 38.);
+        let button = at(center.x - 76., center.y + 108., 152., 40.);
         if !stopped && counts {
-            if Button::new(Icon::Blocks, "切换到按大小", Style::Filled)
+            if Button::new(Icon::Blocks, "按大小查看", Style::Filled)
                 .show(ui, button)
                 .clicked()
             {
@@ -341,9 +333,9 @@ impl App {
                     ui.set_max_width((ctx.content_rect().width() - 40.0).clamp(200.0, 560.0));
                     egui::Frame::new()
                         .fill(RAISED)
-                        .inner_margin(14.0)
+                        .inner_margin(16.0)
                         .corner_radius(8.0)
-                        .stroke(egui::Stroke::new(1.0_f32, MUTED.gamma_multiply(0.3)))
+                        .stroke(egui::Stroke::new(1.0_f32, LINE))
                         .show(ui, |ui| {
                             ui.horizontal_top(|ui| {
                                 let (icon, color) = match notice.kind {
@@ -357,7 +349,13 @@ impl App {
                                     egui::Label::new(RichText::new(&notice.text).color(TEXT))
                                         .wrap(),
                                 );
-                                if ui.small_button("×").on_hover_text("关闭提示").clicked() {
+                                let close = ui.allocate_space(Vec2::splat(24.)).1;
+                                if Button::new(Icon::Close, "关闭提示", Style::Quiet)
+                                    .compact(true)
+                                    .show(ui, close)
+                                    .on_hover_text("关闭提示")
+                                    .clicked()
+                                {
                                     dismiss = true;
                                 }
                             });
@@ -410,7 +408,7 @@ impl App {
                                         egui::Layout::left_to_right(egui::Align::Center),
                                         |ui| {
                                             ui.label(
-                                                RichText::new("跳过的路径与文件").font(strong(15.)),
+                                                RichText::new("跳过的路径与文件").font(strong(14.)),
                                             );
                                         },
                                     );
@@ -420,9 +418,9 @@ impl App {
                             .inner;
                         ui.separator();
                         if errors.is_empty() {
-                            ui.label(RichText::new("暂无读取错误详情。").color(MUTED));
+                            ui.label(RichText::new("没有可显示的读取错误").color(MUTED));
                         } else {
-                            ui.spacing_mut().item_spacing.y = 5.0;
+                            ui.spacing_mut().item_spacing.y = 4.0;
                             let row_height = ui.text_style_height(&egui::TextStyle::Body);
                             egui::ScrollArea::vertical()
                                 .max_height(list_height)

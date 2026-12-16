@@ -5,19 +5,20 @@ use egui::{
     pos2, vec2,
 };
 use std::sync::Arc;
+use unicode_segmentation::UnicodeSegmentation as _;
 
 pub(super) const BG: Color32 = crate::render::BACKGROUND;
-pub(super) const PANEL: Color32 = Color32::from_rgb(21, 25, 33);
-pub(super) const RAISED: Color32 = Color32::from_rgb(31, 37, 48);
-pub(super) const HOVER: Color32 = Color32::from_rgb(41, 49, 62);
-pub(super) const LINE: Color32 = Color32::from_rgb(46, 54, 67);
-pub(super) const TEXT: Color32 = Color32::from_rgb(240, 244, 250);
-pub(super) const MUTED: Color32 = Color32::from_rgb(159, 171, 190);
-pub(super) const SUBTLE: Color32 = Color32::from_rgb(135, 149, 169);
+pub(super) const PANEL: Color32 = Color32::from_rgb(23, 25, 29);
+pub(super) const RAISED: Color32 = Color32::from_rgb(35, 38, 43);
+pub(super) const HOVER: Color32 = Color32::from_rgb(43, 46, 52);
+pub(super) const LINE: Color32 = Color32::from_rgb(45, 48, 53);
+pub(super) const TEXT: Color32 = Color32::from_rgb(236, 237, 239);
+pub(super) const MUTED: Color32 = Color32::from_rgb(170, 176, 186);
+pub(super) const SUBTLE: Color32 = Color32::from_rgb(145, 153, 164);
 pub(super) const ACCENT: Color32 = Color32::from_rgb(97, 223, 202);
 pub(super) const WARNING: Color32 = Color32::from_rgb(255, 193, 119);
 pub(super) const CORAL: Color32 = Color32::from_rgb(255, 139, 143);
-pub(super) const INK: Color32 = Color32::from_rgb(9, 22, 37);
+pub(super) const INK: Color32 = Color32::from_rgb(7, 16, 25);
 
 pub(crate) fn configure(ctx: &egui::Context) {
     configure_fonts(ctx);
@@ -39,11 +40,12 @@ pub(crate) fn configure(ctx: &egui::Context) {
         v.widgets.active.bg_fill = HOVER;
         v.widgets.hovered.bg_stroke = Stroke::new(1., SUBTLE);
         v.widgets.active.bg_stroke = Stroke::new(1., ACCENT);
-        style.spacing.item_spacing = vec2(8., 6.);
-        style.spacing.button_padding = vec2(12., 7.);
+        style.spacing.item_spacing = vec2(8., 4.);
+        style.spacing.button_padding = vec2(12., 8.);
         style.spacing.window_margin = egui::Margin::same(12);
         style.spacing.scroll.bar_width = 5.;
         style.spacing.scroll.floating_width = 3.;
+        style.animation_time = 0.14;
         style.interaction.tooltip_delay = 0.35;
         for key in [egui::TextStyle::Body, egui::TextStyle::Button] {
             style.text_styles.insert(key, FontId::proportional(14.));
@@ -129,12 +131,77 @@ pub(super) fn line(painter: &Painter, rect: Rect, text: &str, font: FontId, colo
         color,
     );
     job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width());
-    let galley = painter.layout_job(job);
+    paint_line(painter, rect, painter.layout_job(job), color);
+}
+
+fn paint_line(painter: &Painter, rect: Rect, galley: Arc<egui::Galley>, color: Color32) {
     painter.with_clip_rect(rect).galley(
         pos2(rect.left(), rect.center().y - galley.size().y * 0.5),
         galley,
         color,
     );
+}
+
+/// Keep the identifying ends of names and whole trailing path components.
+/// Only the displayed string changes. File operations always use the original path.
+pub(super) fn file_line(p: &Painter, rect: Rect, text: &str, font: FontId, color: Color32) {
+    if rect.width() <= 0. {
+        return;
+    }
+    let clean = text.replace(['\n', '\r', '\t'], " ");
+    let fitted = fit_file_text(&clean, |s| {
+        let galley = p.layout_no_wrap(s.to_owned(), font.clone(), color);
+        (galley.size().x <= rect.width()).then_some(galley)
+    });
+    if let Some(galley) = fitted {
+        paint_line(p, rect, galley, color);
+    }
+}
+
+pub(super) fn fit_file_text<T>(text: &str, fit: impl Fn(&str) -> Option<T>) -> Option<T> {
+    if let Some(full) = fit(text) {
+        return Some(full);
+    }
+    let separator = std::path::MAIN_SEPARATOR;
+    let mut tail = text;
+    if let Some((parent, name)) = text.rsplit_once(separator) {
+        if let Some((_, dir)) = parent.rsplit_once(separator)
+            && let Some(pair) = fit(&format!("…{separator}{dir}{separator}{name}"))
+        {
+            return Some(pair);
+        }
+        if let Some(last) = fit(&format!("…{separator}{name}")).or_else(|| fit(name)) {
+            return Some(last);
+        }
+        tail = name;
+    }
+    // Binary search only when even the last component is too long. Splitting
+    // on grapheme boundaries also keeps combining marks attached to letters.
+    let offsets: Vec<_> = tail
+        .grapheme_indices(true)
+        .map(|(i, _)| i)
+        .chain([tail.len()])
+        .collect();
+    let (mut kept, mut limit) = (0, offsets.len() - 1);
+    let mut best = fit("…");
+    while kept + 1 < limit {
+        let n = usize::midpoint(kept, limit);
+        let mut left = n.div_ceil(2);
+        let mut right = offsets.len() - 1 - n / 2;
+        // Keep a letter before the extension so its dot doesn't merge with the ellipsis.
+        if left > 1 && tail[offsets[right]..].starts_with('.') {
+            left -= 1;
+            right -= 1;
+        }
+        let candidate = format!("{}…{}", &tail[..offsets[left]], &tail[offsets[right]..]);
+        if let Some(fitted) = fit(&candidate) {
+            best = Some(fitted);
+            kept = n;
+        } else {
+            limit = n;
+        }
+    }
+    best
 }
 
 pub(super) fn at(left: f32, center_y: f32, width: f32, height: f32) -> Rect {
@@ -162,7 +229,6 @@ pub(super) enum Icon {
     Info,
     Check,
     Warning,
-    Pointer,
     ArrowUpRight,
 }
 
@@ -171,7 +237,7 @@ impl Icon {
     pub(super) fn draw(self, p: &Painter, center: Pos2, size: f32, ink: Color32) {
         let s = size / 24.;
         let pt = |x: f32, y: f32| center + vec2(x - 12., y - 12.) * s;
-        let stroke = Stroke::new((1.8 * s).max(1.2), ink);
+        let stroke = Stroke::new(1.5, ink);
         let path = |points: &[(f32, f32)]| {
             p.add(Shape::line(
                 points.iter().map(|&(x, y)| pt(x, y)).collect(),
@@ -230,12 +296,12 @@ impl Icon {
             Self::Refresh => {
                 let points = (0..=28)
                     .map(|i| {
-                        let a = (-43. + 315. * i as f32 / 28.).to_radians();
+                        let a = (10. + 322. * i as f32 / 28.).to_radians();
                         center + Vec2::angled(a) * 8.5 * s
                     })
                     .collect();
                 p.add(Shape::line(points, stroke));
-                path(&[(14., 6.3), (19., 6.3), (19., 1.3)]);
+                path(&[(14., 8.), (19.5, 8.), (19.5, 2.5)]);
             }
             Self::Stop => {
                 p.rect_filled(Rect::from_min_max(pt(5., 5.), pt(19., 19.)), 2. * s, ink);
@@ -290,10 +356,19 @@ impl Icon {
                     path(&[(x, 10.), (x, 17.)]);
                 }
             }
-            Self::Folder => {
-                p.rect_filled(Rect::from_min_max(pt(2., 4.), pt(11.5, 13.)), 2. * s, ink);
-                p.rect_filled(Rect::from_min_max(pt(2., 6.5), pt(22., 20.)), 2.5 * s, ink);
-            }
+            Self::Folder => path(&[
+                (4., 4.5),
+                (9., 4.5),
+                (11.5, 7.),
+                (20., 7.),
+                (21.5, 8.5),
+                (21.5, 18.),
+                (20., 19.5),
+                (4., 19.5),
+                (2.5, 18.),
+                (2.5, 6.),
+                (4., 4.5),
+            ]),
             Self::File => {
                 path(&[
                     (14., 2.),
@@ -348,7 +423,6 @@ impl Icon {
                 path(&[(12., 8.), (12., 14.)]);
                 dot(12., 17., 1.);
             }
-            Self::Pointer => path(&[(4., 3.), (10., 21.), (13., 14.), (21., 11.), (4., 3.)]),
             Self::ArrowUpRight => {
                 path(&[(5., 19.), (19., 5.)]);
                 path(&[(6., 5.), (19., 5.), (19., 18.)]);
@@ -380,6 +454,7 @@ pub(super) fn logo(p: &Painter, rect: Rect) {
 pub(super) enum Style {
     Quiet,
     Active,
+    Toggled,
     Filled,
     Primary,
     Danger,
@@ -426,45 +501,46 @@ impl<'a> Button<'a> {
         };
         let response = ui.interact(rect, id, sense);
         response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::Role::Button, self.enabled, self.label)
+            if matches!(self.style, Style::Active | Style::Toggled) {
+                egui::WidgetInfo::selected(egui::Role::Button, self.enabled, true, self.label)
+            } else {
+                egui::WidgetInfo::labeled(egui::Role::Button, self.enabled, self.label)
+            }
         });
         let hot = self.enabled && (response.hovered() || response.has_focus());
         let pressed = self.enabled && response.is_pointer_button_down_on();
+        let hover = ui.ctx().animate_bool_responsive(id.with("hover"), hot);
         let (fill, color) = match self.style {
             Style::Quiet => (
-                if hot { RAISED } else { Color32::TRANSPARENT },
-                if hot { TEXT } else { MUTED },
+                RAISED.gamma_multiply(hover),
+                MUTED.lerp_to_gamma(TEXT, hover),
             ),
-            Style::Active => (if hot { HOVER } else { RAISED }, ACCENT),
-            Style::Filled => (if hot { HOVER } else { RAISED }, TEXT),
+            Style::Active => (RAISED.lerp_to_gamma(HOVER, hover), ACCENT),
+            Style::Toggled | Style::Filled => (RAISED.lerp_to_gamma(HOVER, hover), TEXT),
             Style::Primary => (
-                if hot {
-                    Color32::from_rgb(135, 240, 221)
-                } else {
-                    ACCENT
-                },
+                ACCENT.lerp_to_gamma(Color32::from_rgb(135, 240, 221), hover),
                 INK,
             ),
-            Style::Danger => (CORAL.gamma_multiply(if hot { 0.2 } else { 0.1 }), CORAL),
+            Style::Danger => (CORAL.gamma_multiply(0.1 + 0.1 * hover), CORAL),
         };
         let p = ui.painter();
         let tint = |c: Color32| {
             if !self.enabled {
                 c.gamma_multiply(0.45)
             } else if pressed {
-                c.gamma_multiply(0.68)
+                c.gamma_multiply(0.82)
             } else {
                 c
             }
         };
         let border = if response.has_focus() {
             Stroke::new(1.5, ACCENT)
-        } else if self.style == Style::Filled {
-            Stroke::new(1., LINE)
+        } else if matches!(self.style, Style::Active | Style::Filled) {
+            Stroke::new(1., Color32::from_white_alpha(24))
         } else {
             Stroke::NONE
         };
-        p.rect(rect, 7., tint(fill), border, StrokeKind::Inside);
+        p.rect(rect, 8., tint(fill), border, StrokeKind::Inside);
         let center = rect.center();
         let fg = tint(color);
         if self.icon_only {
@@ -476,9 +552,9 @@ impl<'a> Button<'a> {
                 FontId::proportional(13.)
             };
             let label = p.layout_no_wrap(self.label.to_owned(), font, fg);
-            let start = center.x - (23. + label.size().x) / 2.;
+            let start = center.x - (24. + label.size().x) / 2.;
             self.icon.draw(p, pos2(start + 8., center.y), 16., fg);
-            p.galley(pos2(start + 23., center.y - label.size().y / 2.), label, fg);
+            p.galley(pos2(start + 24., center.y - label.size().y / 2.), label, fg);
         }
         if self.enabled {
             response.on_hover_cursor(egui::CursorIcon::PointingHand)

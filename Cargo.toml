@@ -9,6 +9,7 @@ egui_system_font_provider = "0.37"
 fontique = { version = "0.11.1", default-features = false, features = ["system", "fontconfig-dlopen"] }
 
 rayon = "1.12"
+unicode-segmentation = "1.13"
 
 [profile.release]
 lto = "thin"

@@ -12,7 +12,7 @@ pub const HEIGHT_TILE_SIDE: usize = 16;
 // eframe requests wgpu's default 128 MiB limit per storage binding on Metal.
 const MAX_GPU_STORAGE_BYTES: usize = 128 * 1024 * 1024;
 pub const NONE: u32 = u32::MAX;
-pub const BACKGROUND: Color32 = Color32::from_rgb(13, 16, 22);
+pub const BACKGROUND: Color32 = Color32::from_rgb(16, 18, 21);
 
 // Logical-point design tokens for the shared platform material.
 const MIN_PLATFORM_SIDE: f32 = 28.0;

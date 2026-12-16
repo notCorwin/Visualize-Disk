@@ -2218,9 +2218,7 @@ mod tests {
         let trigger = shapes
             .iter()
             .find_map(|shape| match &shape.shape {
-                egui::epaint::Shape::Text(text)
-                    if text.galley.text() == "跳过的路径与文件（107462）" =>
-                {
+                egui::epaint::Shape::Text(text) if text.galley.text() == "已跳过 107,462 项" => {
                     Some(text.pos + text.galley.rect.center().to_vec2())
                 }
                 _ => None,

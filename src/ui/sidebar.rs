@@ -56,18 +56,18 @@ impl App {
         let p = ui.painter_at(rect);
         p.rect_filled(rect, 0., PANEL);
         p.vline(rect.left() + 0.5, rect.y_range(), Stroke::new(1., LINE));
-        let pad = if rect.width() < 300. { 16. } else { 22. };
+        let pad = if rect.width() < 300. { 16. } else { 20. };
         let left = rect.left() + pad;
         let right = rect.right() - pad;
         let top = rect.top();
         let dense = rect.height() < 570.;
-        let split = top + if dense { 116. } else { 138. };
+        let split = top + if dense { 112. } else { 128. };
         let bottom = rect.bottom() - 8.;
         let inset = Rect::from_min_max(pos2(left, top), pos2(right, split));
         self.summary(ui, inset, self.stats.as_ref()?);
         p.hline(left..=right, split, Stroke::new(1., LINE));
 
-        let header_y = split + if dense { 23. } else { 29. };
+        let header_y = split + if dense { 24. } else { 28. };
         let title = match self.displayed_mode() {
             LayoutMode::Size => "占用排行",
             LayoutMode::FileCount => "文件数排行",
@@ -79,7 +79,7 @@ impl App {
             strong(16.),
             TEXT,
         );
-        let search_rect = at(left, header_y + 37., right - left, 34.);
+        let search_rect = at(left, header_y + 36., right - left, 36.);
         let submitted = self.search_field(ui, search_rect);
 
         let scene = self.ui_scene.as_ref()?;
@@ -115,7 +115,7 @@ impl App {
             MUTED,
         );
         let list = Rect::from_min_max(
-            pos2(rect.left() + 8., search_rect.bottom() + 10.),
+            pos2(rect.left() + 8., search_rect.bottom() + 8.),
             pos2(rect.right() - 8., bottom),
         );
         if rows.is_empty() {
@@ -123,7 +123,7 @@ impl App {
                 p.text(
                     list.center_top() + vec2(0., 40.),
                     Align2::CENTER_CENTER,
-                    "没有匹配的图块",
+                    "未找到匹配项",
                     FontId::proportional(14.),
                     MUTED,
                 );
@@ -163,7 +163,7 @@ impl App {
         if std::mem::take(&mut self.view.scroll_to_top) {
             scroll = scroll.vertical_scroll_offset(0.);
         }
-        let row_height = if dense { 48. } else { 54. };
+        let row_height = if dense { 48. } else { 52. };
         let mut row_hovered = None;
         scroll.show_rows(&mut list_ui, row_height, rows.len(), |ui, range| {
             if std::mem::take(&mut self.view.scroll_to_selection)
@@ -200,17 +200,22 @@ impl App {
                     row_hovered = Some(id);
                 }
                 let p = ui.painter();
-                if selected || hot || hovered == Some(id) {
+                let hover = ui
+                    .ctx()
+                    .animate_bool_responsive(r.id.with("hover"), hot || hovered == Some(id));
+                if selected || hover > 0. {
                     p.rect(
                         rect,
                         8.,
                         if selected {
-                            tile.color.gamma_multiply(0.15)
+                            HOVER
                         } else {
-                            RAISED
+                            RAISED.gamma_multiply(hover)
                         },
                         if r.has_focus() {
                             Stroke::new(1., ACCENT)
+                        } else if selected {
+                            Stroke::new(1., Color32::from_white_alpha(24))
                         } else {
                             Stroke::NONE
                         },
@@ -220,38 +225,38 @@ impl App {
                 let y = rect.center().y;
                 let left = rect.left() + pad - 8.;
                 let right = rect.right() - pad + 8.;
-                let x = left + 29.;
-                tile.icon().draw(p, pos2(left + 9., y), 20., tile.color);
+                let x = left + 28.;
+                tile.icon().draw(p, pos2(left + 8., y), 16., tile.color);
                 let value = match scene.mode {
                     LayoutMode::Size => bytes(tile.size),
                     LayoutMode::FileCount => number(tile.file_count as u64),
                 };
                 let size = p.text(
-                    pos2(right, y - 9.5),
+                    pos2(right, y - 10.),
                     Align2::RIGHT_CENTER,
                     value,
-                    strong(13.),
+                    FontId::monospace(14.),
                     TEXT,
                 );
                 let share = p.text(
                     pos2(right, y + 10.),
                     Align2::RIGHT_CENTER,
                     percent(tile.weight(scene.mode), total),
-                    FontId::proportional(12.),
+                    FontId::monospace(13.),
                     MUTED,
                 );
-                line(
+                file_line(
                     p,
-                    at(x, y - 9.5, size.left() - x - 10., 21.),
+                    at(x, y - 10., size.left() - x - 8., 20.),
                     &tile.name(),
-                    strong(14.),
+                    FontId::proportional(14.),
                     TEXT,
                 );
                 let parent = tile.path.parent().unwrap_or(&tile.path);
-                line(
+                file_line(
                     p,
-                    at(x, y + 10., share.left() - x - 10., 19.),
-                    &compact_path(parent),
+                    at(x, y + 10., share.left() - x - 8., 20.),
+                    &parent.to_string_lossy(),
                     FontId::proportional(12.),
                     SUBTLE,
                 );
@@ -279,10 +284,13 @@ impl App {
         }
         let focus = ui.memory(|m| m.has_focus(id));
         let p = ui.painter_at(rect);
-        let edge = if focus { ACCENT } else { LINE };
-        p.rect(rect, 8., BG, Stroke::new(1., edge), StrokeKind::Inside);
-        p.rect_filled(rect.shrink(1.), 7., BG);
-        Icon::Search.draw(&p, rect.left_center() + vec2(17., 0.), 16., MUTED);
+        let edge = if focus {
+            Stroke::new(1.5, ACCENT)
+        } else {
+            Stroke::new(1., LINE)
+        };
+        p.rect(rect, 8., BG, edge, StrokeKind::Inside);
+        Icon::Search.draw(&p, rect.left_center() + vec2(16., 0.), 16., MUTED);
         let mut edit_ui = ui.new_child(
             egui::UiBuilder::new()
                 .id_salt("filter")
@@ -294,15 +302,15 @@ impl App {
                 .id(id)
                 .align(Align2::LEFT_CENTER)
                 .frame(egui::Frame::NONE.inner_margin(egui::Margin {
-                    left: 31,
-                    right: 34,
+                    left: 32,
+                    right: 40,
                     top: 0,
                     bottom: 0,
                 }))
                 .min_size(rect.size())
                 .desired_width(rect.width())
                 .font(FontId::proportional(13.))
-                .hint_text(RichText::new("搜索图块名称或路径").color(SUBTLE).size(13.)),
+                .hint_text(RichText::new("搜索名称或路径").color(SUBTLE).size(13.)),
         );
         if response.changed() {
             self.selected = None;
@@ -312,7 +320,7 @@ impl App {
         if !self.view.search.is_empty() {
             if Button::new(Icon::Close, "清空搜索", Style::Quiet)
                 .compact(true)
-                .show(ui, at(rect.right() - 30., rect.center().y, 26., 26.))
+                .show(ui, at(rect.right() - 32., rect.center().y, 28., 28.))
                 .on_hover_text("清空搜索")
                 .clicked()
             {
@@ -320,17 +328,19 @@ impl App {
                 response.request_focus();
             }
         } else if !focus {
-            let shortcut = if cfg!(target_os = "macos") {
-                "⌘F"
+            let (shortcut, width) = if cfg!(target_os = "macos") {
+                ("⌘F", 32.)
             } else {
-                "Ctrl F"
+                ("Ctrl F", 44.)
             };
+            let cap = at(rect.right() - width - 8., rect.center().y, width, 20.);
+            p.rect(cap, 4., RAISED, Stroke::new(1., LINE), StrokeKind::Inside);
             p.text(
-                rect.right_center() - vec2(10., 0.),
-                Align2::RIGHT_CENTER,
+                cap.center(),
+                Align2::CENTER_CENTER,
                 shortcut,
-                FontId::proportional(11.5),
-                SUBTLE,
+                FontId::proportional(12.),
+                MUTED,
             );
         }
         response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
@@ -343,18 +353,18 @@ impl App {
         let y = rect.center().y;
         let main = mode == LayoutMode::Size;
         let (label, detail) = if main {
-            ("文件总大小", "按文件逻辑大小合计，可能与实际磁盘占用不同。")
+            ("文件总大小", "按文件逻辑大小合计，可能与实际磁盘占用不同")
         } else {
             ("图中文件数", mode.explanation())
         };
         let heading = p.text(
-            pos2(x, y - 36.),
+            pos2(x, y - 32.),
             Align2::LEFT_CENTER,
             label,
             FontId::proportional(13.),
             MUTED,
         );
-        Icon::Info.draw(&p, heading.right_center() + vec2(13., 0.), 14., SUBTLE);
+        Icon::Info.draw(&p, heading.right_center() + vec2(12., 0.), 16., SUBTLE);
         ui.interact(
             heading.expand2(vec2(22., 5.)),
             ui.make_persistent_id("summary_hint"),
@@ -366,10 +376,10 @@ impl App {
         let files = stats.total_files as u64;
         let value = if main { bytes(total) } else { number(total) };
         let (amount, unit) = value.split_once(' ').unwrap_or((&value, ""));
-        let radius = if rect.width() >= 260. { 41. } else { 35. };
-        let center = pos2(rect.right() - radius - 2., y);
-        let width = center.x - radius - x - 10.;
-        let mut font_size = 35.;
+        let radius = if rect.width() >= 260. { 40. } else { 36. };
+        let center = pos2(rect.right() - radius, y);
+        let width = center.x - radius - x - 12.;
+        let mut font_size = 32.;
         let unit_width = if unit.is_empty() { 0. } else { 36. };
         while font_size > 16.
             && p.layout_no_wrap(amount.into(), strong(font_size), TEXT)
@@ -378,7 +388,7 @@ impl App {
                 + unit_width
                 > width
         {
-            font_size -= 1.;
+            font_size -= 2.;
         }
         let figure = p.text(
             pos2(x, y),
@@ -392,7 +402,7 @@ impl App {
                 figure.right_center() + vec2(6., font_size * 0.14),
                 Align2::LEFT_CENTER,
                 unit,
-                strong(16.),
+                FontId::proportional(16.),
                 MUTED,
             );
         }
@@ -403,7 +413,7 @@ impl App {
         };
         line(
             &p,
-            at(x, y + 35., width, 22.),
+            at(x, y + 32., width, 20.),
             &subtitle,
             FontId::proportional(13.),
             MUTED,
@@ -419,7 +429,7 @@ impl App {
         }
         let count = leaders.len().min(RING_ITEMS);
         let mut end = 0_u64;
-        let stroke = if radius > 40. { 8. } else { 7. };
+        let stroke = 6.;
         p.circle_stroke(center, radius - stroke / 2., Stroke::new(stroke, LINE));
         for id in leaders.iter().take(count) {
             let tile = &scene.tiles[id];
@@ -447,14 +457,14 @@ impl App {
             center - vec2(0., 8.),
             Align2::CENTER_CENTER,
             &share,
-            strong(if radius > 40. { 15. } else { 13. }),
+            FontId::monospace(14.),
             TEXT,
         );
         p.text(
             center + vec2(0., 10.),
             Align2::CENTER_CENTER,
             format!("前 {count} 项"),
-            FontId::proportional(11.),
+            FontId::proportional(12.),
             MUTED,
         );
         ui.interact(
@@ -463,23 +473,7 @@ impl App {
             Sense::hover(),
         )
         .on_hover_text(format!(
-            "排行前 {count} 项合计占{label}的 {share}，灰色部分为其余项目。"
+            "前 {count} 项占{label}的 {share}，灰色表示其余项目"
         ));
     }
-}
-
-fn compact_path(path: &Path) -> Cow<'_, str> {
-    let Some((name, parent)) = path.file_name().zip(path.parent()) else {
-        return path.to_string_lossy();
-    };
-    let Some(grandparent) = parent.file_name() else {
-        return path.to_string_lossy();
-    };
-    let separator = std::path::MAIN_SEPARATOR;
-    format!(
-        "…{separator}{}{separator}{}",
-        grandparent.to_string_lossy(),
-        name.to_string_lossy()
-    )
-    .into()
 }

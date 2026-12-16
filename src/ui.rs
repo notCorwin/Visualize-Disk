@@ -20,7 +20,6 @@ use eframe::egui::{
 pub(crate) use map::tooltip_size;
 use std::{
     borrow::Cow,
-    path::Path,
     sync::atomic::Ordering,
     time::{Duration, Instant},
 };
@@ -87,7 +86,7 @@ impl LayoutMode {
     fn explanation(self) -> &'static str {
         match self {
             Self::Size => "面积按文件逻辑大小计算。没有子文件夹的目录会合并为一个图块。",
-            Self::FileCount => "只显示没有子文件夹的目录，面积按其中的文件数计算。",
+            Self::FileCount => "只显示没有子文件夹的目录，面积按其中的文件数计算",
         }
     }
 }
@@ -140,7 +139,7 @@ impl Workspace {
 
     fn new(bounds: Rect, hide_sidebar: bool) -> Self {
         let narrow = bounds.width() < 1000.;
-        let pad = if narrow { 12. } else { 18. };
+        let pad = if narrow { 12. } else { 16. };
         let toolbar = Self::toolbar_rect(bounds);
         let mut body = bounds;
         body.min.y = toolbar.bottom();
@@ -228,7 +227,7 @@ impl App {
         if !self.has_map() {
             let body = Rect::from_min_max(layout.toolbar.left_bottom(), ui.max_rect().max);
             self.empty_map(ui, body, progress);
-            self.show_log_drawer(ui, log_anchor, layout.toolbar.bottom() + 6.);
+            self.show_log_drawer(ui, log_anchor, layout.toolbar.bottom() + 8.);
             return;
         }
         let response = ui.interact(
@@ -256,7 +255,7 @@ impl App {
             .and_then(|rect| self.sidebar(ui, rect, hovered));
         self.map(ui, &response, hovered, row_hovered);
         self.inspector(ui, layout.inspector, hovered.or(row_hovered), progress);
-        self.show_log_drawer(ui, log_anchor, layout.toolbar.bottom() + 6.);
+        self.show_log_drawer(ui, log_anchor, layout.toolbar.bottom() + 8.);
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
@@ -333,7 +332,7 @@ impl App {
         let pad = if dense {
             4.
         } else if compact {
-            14.
+            16.
         } else {
             20.
         };
@@ -346,35 +345,35 @@ impl App {
             );
         }
         if !dense {
-            logo(p, at(x, y, 26., 26.));
+            logo(p, at(x, y, 24., 24.));
         }
         let modes_left = if available >= 770. {
             p.text(
-                pos2(x + 38., y),
+                pos2(x + 36., y),
                 Align2::LEFT_CENTER,
                 "Visualize Disk",
-                strong(18.),
+                strong(16.),
                 TEXT,
             );
-            x + 188.
+            x + 184.
         } else if dense {
             x
         } else {
-            x + 46.
+            x + 44.
         };
         // At high UI zoom even the smallest window must fit six actions
         // alongside the native window buttons, including the skipped log.
         let step = ((rect.right() - pad - modes_left - 8.) / 6.).min(40.);
-        let button_width = (step - 2.).min(34.);
+        let button_width = (step - 2.).min(32.);
         let modes_width = if icon_modes {
             2. * step + 8.
         } else if compact {
-            193.
+            196.
         } else {
-            218.
+            216.
         };
         let modes = at(modes_left, y, modes_width, 40.);
-        p.rect(modes, 10., BG, Stroke::new(1., LINE), StrokeKind::Inside);
+        p.rect(modes, 12., BG, Stroke::new(1., LINE), StrokeKind::Inside);
         let slot = (modes_width - 8.) / 2.;
         for (i, mode, icon, label) in [
             (0., LayoutMode::Size, Icon::Blocks, "按大小"),
@@ -408,13 +407,13 @@ impl App {
                 if !has_map || hidden {
                     Style::Quiet
                 } else {
-                    Style::Active
+                    Style::Toggled
                 },
             )
             .id(name)
             .enabled(has_map)
             .compact(true)
-            .show(ui, at(right, y, button_width, 34.))
+            .show(ui, at(right, y, button_width, 32.))
             .on_hover_text(&label)
             .clicked()
             {
@@ -431,7 +430,7 @@ impl App {
             right -= step - button_width;
         }
         if !dense {
-            right -= 10.;
+            right -= 8.;
             p.vline(right, y - 10. ..=y + 10., Stroke::new(1., LINE));
             right -= 16.;
         }
@@ -467,7 +466,7 @@ impl App {
         let rescan = Button::new(icon, label, Style::Filled)
             .compact(slim)
             .enabled(enabled)
-            .show(ui, at(right, y, width, 34.))
+            .show(ui, at(right, y, width, 32.))
             .on_hover_text(hint);
         if rescan.clicked() && enabled {
             if let Some(job) = &self.job {
@@ -482,41 +481,40 @@ impl App {
             .or_else(|| self.stats.as_ref().map(|s| s.skipped))
             .unwrap_or(0);
         let anchor = (skipped > 0 || self.show_errors).then(|| {
-            let available = right - modes.right() - 10.;
-            let long = available >= 204. && skipped < 100_000_000;
-            let width = if dense {
+            let count = number(skipped);
+            let label = format!("已跳过 {count} 项");
+            let label_width = p
+                .layout_no_wrap(label.clone(), FontId::proportional(13.), MUTED)
+                .size()
+                .x;
+            let room = right - modes.right() - 12.;
+            let icon_only = dense || label_width + 40. > room;
+            let width = if icon_only {
                 button_width
-            } else if long {
-                218_f32.min(available)
             } else {
-                116_f32.min(available)
+                (label_width + 40.).max(144.).min(room)
             };
             right -= width;
-            let label = if long {
-                format!("跳过的路径与文件（{skipped}）")
-            } else {
-                format!("跳过 {}", number(skipped))
-            };
             if Button::new(
                 Icon::List,
                 &label,
                 if self.show_errors {
-                    Style::Active
+                    Style::Toggled
                 } else {
                     Style::Quiet
                 },
             )
             .id("skipped")
-            .compact(width < 104. || skipped >= 100_000_000)
-            .show(ui, at(right, y, width, 34.))
-            .on_hover_text(format!("查看跳过的路径与文件（{}）", number(skipped)))
+            .compact(icon_only)
+            .show(ui, at(right, y, width, 32.))
+            .on_hover_text(format!("查看跳过的路径与文件（{count} 项）"))
             .clicked()
             {
                 self.show_errors = !self.show_errors;
             }
             right
         });
-        let actions = at(right, y, rect.right() - pad - right, 34.);
+        let actions = at(right, y, rect.right() - pad - right, 32.);
         bar.handle_input(&[modes, actions]);
         let space = right - modes.right() - 32.;
         let (status, color) = if scanning {
@@ -532,15 +530,10 @@ impl App {
             ("正在绘图", ACCENT)
         } else if self.partial_scan && self.stats.is_some() {
             ("部分扫描结果", WARNING)
+        } else if self.stats.is_some() && self.watcher.is_some() {
+            ("实时更新", ACCENT)
         } else if self.stats.is_some() {
-            (
-                if self.watcher.is_some() {
-                    "实时更新"
-                } else {
-                    "扫描完成"
-                },
-                ACCENT,
-            )
+            ("扫描完成", MUTED)
         } else if self.worker_busy || self.pending_scan_result.is_some() {
             ("正在绘图", ACCENT)
         } else {
@@ -557,8 +550,14 @@ impl App {
                 .stats
                 .as_ref()
                 .filter(|_| !scanning && !self.partial_scan);
-            let timed = complete
-                .map(|s| format!("{status}  ·  扫描用时 {:.1} 秒", s.elapsed.as_secs_f64()));
+            let timed = complete.map(|s| {
+                let elapsed = s.elapsed.as_secs_f64();
+                if self.watcher.is_some() {
+                    format!("{status}  ·  上次扫描 {elapsed:.1} 秒")
+                } else {
+                    format!("{status}  ·  {elapsed:.1} 秒")
+                }
+            });
             let text = timed.as_deref().filter(|s| fits(s)).unwrap_or(status);
             let label = p.text(
                 pos2(right - 12., y),
@@ -567,7 +566,9 @@ impl App {
                 FontId::proportional(13.),
                 MUTED,
             );
-            p.circle_filled(pos2(label.left() - 10., y), 3.5, color);
+            if color != MUTED {
+                p.circle_filled(pos2(label.left() - 12., y), 3., color);
+            }
             if let Some(stats) = complete {
                 ui.interact(
                     label.expand(4.),
