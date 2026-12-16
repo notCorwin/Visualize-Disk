@@ -16,7 +16,8 @@ if [[ "$(uname -s)" != Darwin ]]; then
     exit 1
 fi
 if [[ "$BUILD" == 1 ]]; then
-    (cd "$ROOT" && cargo build --release --locked)
+    # Build where the packager reads, even with a global Cargo target directory.
+    (cd "$ROOT" && cargo build --release --locked --target-dir "$ROOT/target")
 fi
 
 BINARY="$ROOT/target/release/visualize-disk"
