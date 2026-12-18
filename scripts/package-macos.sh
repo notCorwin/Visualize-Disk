@@ -2,6 +2,11 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TOOLS_DIR="$ROOT/scripts"
+if [[ -f "$ROOT/../mono" && -f "$ROOT/../Shared/Build/macos-sign.sh" ]]; then
+    TOOLS_DIR="$ROOT/../Shared/Build"
+fi
+source "$TOOLS_DIR/macos-sign.sh"
 BUILD=1
 INSTALL=1
 for arg in "$@"; do
@@ -35,13 +40,8 @@ touch "$BUNDLE"
 /usr/bin/plutil -lint "$BUNDLE/Contents/Info.plist"
 # A certificate-backed designated requirement preserves Full Disk Access across
 # rebuilds. Ad-hoc signatures are tied to a changing executable hash.
-SIGNING_IDENTITY="${CODESIGN_IDENTITY:-}"
-if [[ -z "$SIGNING_IDENTITY" ]]; then
-    SIGNING_IDENTITY="$(/usr/bin/security find-identity -v -p codesigning | /usr/bin/awk '/"Apple Development:/ { print $2; exit }')"
-    SIGNING_IDENTITY="${SIGNING_IDENTITY:--}"
-fi
-/usr/bin/codesign --force --sign "$SIGNING_IDENTITY" "$BUNDLE"
-/usr/bin/codesign --verify --deep --strict "$BUNDLE"
+SIGNING_IDENTITY="$(resolve_codesign_identity "Apple Development:")"
+sign_app_bundle "$BUNDLE" "$SIGNING_IDENTITY" --verify
 
 if [[ "$INSTALL" == 1 ]]; then
     STAGE="$(mktemp -d /Applications/.visualize-disk.XXXXXX)"
